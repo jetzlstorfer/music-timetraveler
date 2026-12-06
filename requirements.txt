@@ -3,7 +3,7 @@ requests==2.34.2
 python-dotenv==1.2.4
 gunicorn==27.0.1
 azure-cosmos==4.17.1
-cryptography==50.0.2
+cryptography==51.0.0
 pytest==9.2.0
 ijson==3.6.0
 ruff==0.17.6
