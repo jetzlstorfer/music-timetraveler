@@ -6,4 +6,4 @@ azure-cosmos==4.17.2
 cryptography==51.0.1
 pytest==9.2.0
 ijson==3.6.0
-ruff==0.17.7
+ruff==0.17.8
