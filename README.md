@@ -71,11 +71,11 @@ The app supports three configuration modes:
 | **Both** | Spotify takes priority for first-listen and search. The Last.fm widgets remain available as a secondary source. |
 | **Last.fm only** (set `LASTFM_API_KEY`) | Legacy mode for users with long Last.fm scrobble histories but no Spotify export. |
 
-`/api/status` reports provider configuration. `/api/ready` also checks persistence and, when configured, the application queues and staging container.
+`/api/status` reports provider configuration. `/api/ready` also checks persistence and, when configured, the application queues and staging container. Neither endpoint calls the external providers.
 
 1. **Set up Spotify** *(recommended)* — see [Setting up Spotify OAuth](#setting-up-spotify-oauth) below. This is the preferred path: instant lookups, full history, no rate limits.
 
-2. **Get a Last.fm API key** at https://www.last.fm/api/account/create *(optional — only needed if you want the Last.fm widgets or are running in Last.fm-only mode. Spotify-only deployments can skip this entirely.)*
+2. **Get a [Last.fm API key](https://www.last.fm/api/account/create)** (optional). For `track.search` and `track.getInfo`, the key owner needs an active Pro subscription. [Last.fm error 33](https://www.last.fm/api/errorcodes) indicates that requirement isn't met. Spotify-only deployments can skip this step.
 
 3. **Configure environment**:
    ```bash
@@ -246,11 +246,11 @@ The emulator exposes the database endpoint on `http://localhost:8081` and the lo
 
 ## Deploy to Azure
 
-The candidate runs Python 3.12 on Linux Flex Consumption (no always-ready instances), using one Standard LRS storage account for host, deployment, staging and queue data. A system-assigned identity accesses the named containers and queues and signs short-lived user-delegation grants. No image build or registry is needed. Execution, Cosmos RUs, storage, transactions and logs can still incur charges.
+Production runs Python 3.12 on Linux Flex Consumption (no always-ready instances), using one Standard LRS storage account for host, deployment, staging and queue data. A system-assigned identity accesses the named containers and queues and signs short-lived user-delegation grants. No image build or registry is needed. Execution, Cosmos RUs, storage, transactions and logs can still incur charges.
 
 ### Approval and staging
 
-1. **Before provisioning**, privately record the subscription, existing resource group, original `AZURE_ENV_NAME` and `AZURE_LOCATION`, serverless Cosmos account/database, container keys and TTLs above, credential references, DNS/TLS bindings and known-good Container Apps revision. Keep the same session hash, Fernet key and production `https://<existing-host>/api/spotify/callback`. Do not export production data. The template references the original group, account and `lastfm-timetraveler` database as existing and adds only `jobs` to that database. `REQUIRE_COSMOS=1` prevents fallback to SQLite.
+1. **Before provisioning**, privately record the subscription, existing resource group, original `AZURE_ENV_NAME` and `AZURE_LOCATION`, serverless Cosmos account/database, container keys and TTLs above, credential references, DNS/TLS bindings and known-good Functions release commit. Keep the same session hash, Fernet key and production `https://<existing-host>/api/spotify/callback`. Do not export production data. The template references the original group, account and `lastfm-timetraveler` database as existing and manages only `jobs` in that database. `REQUIRE_COSMOS=1` prevents fallback to SQLite.
 2. Compile with `az bicep build --file infra/main.bicep --stdout`. For each approved target, use Azure CLI subscription deployment **what-if** with the template and securely resolved parameters from `infra/main.parameters.json`. Review privately; stop on replacements, deletions, unexpected account names or secret changes. Do not pass secrets in command history. Use incremental deployment only. After explicit approval use `azd provision` with that exact environment and the provider settings above. `CUSTOM_DOMAIN_NAME` adds the existing HTTPS origin to Blob CORS; it does not bind DNS or certificates.
 3. Stage first against a separately approved **isolated** Cosmos environment with matching containers, distinct storage and test credentials. Exercise the real Cosmos paths, user-delegation PUTs, retries, duplicate delivery, deletion and OAuth across cold starts before production. Verify `/api/ready`, the candidate hostname, domain ownership verification, certificate provisioning and the rollback binding. Never enable two consumers on the same jobs.
 
@@ -258,11 +258,12 @@ The candidate runs Python 3.12 on Linux Flex Consumption (no always-ready instan
 
 `.github/workflows/lint-build.yml` runs Ruff, pytest, Bicep validation and a native host smoke test against an extracted Linux ZIP. Merging does **not** provision or deploy. Configure required reviewers and a `main`-only branch policy for the GitHub `production` environment, and scope its OIDC federated identity to code deployment on the intended Function App. Set environment variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` and `AZURE_FUNCTIONAPP_NAME` (from provisioning). Manually dispatch **Deploy verified Functions ZIP** on `main` with approval enabled. The retained `azure-aca-deploy.yml` filename now targets Functions only; it verifies the ZIP digest and does not rebuild it.
 
-### Cutover and recovery
+### Verification and recovery
 
-- Pause submissions and drain in-flight work. Only with separate approval switch the hostname and TLS binding, leaving the old revision intact. Verify HTTPS, login/callback, sync, upload, first listen, history, deletion and logout. Monitor failures, oldest queue message, expired leases and poison queues without logging query strings, signed URLs or user data. Messages contain only IDs. After five deliveries poison handlers mark failures; investigate the cause before replaying work. Never replay deleted or cancelled jobs.
-- **Rollback:** pause intake, reconcile queued IDs with the job ledger, drain or disable queue triggers, then restore the previous DNS/TLS binding and known-good revision. Retain outstanding staging data and job records for reconciliation within their retention windows. Do not restore over newer Cosmos records.
-- Only after the observation window and explicit cleanup approval, verify ownership and dependencies before removing obsolete app-specific compute, registry, unused environment, roles and legacy container files. Never delete the resource group or database. Compare private 7- and 30-day costs at similar traffic including storage and logging. The fixed registry meter stops only after retirement and billing settlement.
+- Keep the public CNAME pointing directly to the Function App hostname, retain the `asuid` TXT record and verify the site-scoped managed certificate and SNI binding. Code releases don't require DNS changes. Verify HTTPS, login/callback, sync, upload, first listen, history and logout. Test deletion only with isolated fixtures.
+- Monitor failures, oldest queue message, expired leases and poison queues without logging query strings, signed URLs or user data. Messages contain only IDs. After five deliveries poison handlers mark failures; investigate the cause before replaying work. Never replay deleted or cancelled jobs.
+- **Rollback:** pause intake, reconcile queued IDs with the job ledger and drain or disable queue triggers. Revert the faulty code through a reviewed PR to `main`, then deploy via the same approved ZIP workflow. Verify job compatibility before resuming workers. Retain staging data and job records within their retention windows. Do not restore over newer Cosmos records or point DNS at the retired container hostname.
+- Compare private 7- and 30-day costs at similar traffic, including storage and logging. Confirm the registry meter stops after billing settles.
 
 ## How it works
 

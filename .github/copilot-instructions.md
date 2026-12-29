@@ -67,4 +67,4 @@ Track lookups *update* an existing artist first-listen cache entry if the track'
 - **Text normalization** uses `casefold()` and whitespace collapsing (see `normalize_lastfm_text` in `app.py` and `_normalize_lookup_value` in `database.py`)
 - **Test classes** group tests by feature area (e.g., `TestFirstListen`, `TestHistory`, `TestArtistFirstListenEndpoint`)
 - **Environment config** via `.env` file loaded with `python-dotenv`; see `.env.example` for all variables
-- **Deployment**: see README for isolated native host smoke tests, manual OIDC ZIP release and rollback. Provisioning, production auth/DNS and retirement require separate explicit approvals.
+- **Deployment**: see README for isolated native host smoke tests and the approved `main`-only OIDC ZIP release. Roll back through the same workflow, not a container image or DNS change. Provisioning, production auth/DNS and retirement require separate explicit approvals.
