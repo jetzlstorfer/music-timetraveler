@@ -3,7 +3,7 @@
 ## Build & Run
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 python app.py              # dev server on :5000
 make dev                   # Flask debug mode
 ```
@@ -12,13 +12,13 @@ make dev                   # Flask debug mode
 
 **Lint with Ruff:**
 ```bash
-make lint                  # or: ruff check app.py database.py test_app.py
+make lint                  # or: ruff check .
 ```
 
 **Run tests:**
 ```bash
 make test                  # or: pytest
-pytest test_app.py::TestFirstListen::test_first_listen_returns_result   # single test
+pytest test_app.py::TestFirstListen::test_track_found_with_exact_date
 pytest -k "artist"         # run tests matching keyword
 ```
 
@@ -30,14 +30,16 @@ Tests use an `isolated_db` autouse fixture that patches `database.DB_PATH` to a 
 
 ### Key files
 
-- `app.py` — all Flask routes plus Last.fm scraping, Spotify OAuth/import/sync logic (~2700 lines)
-- `database.py` — persistence abstraction with a unified public API (`get_cached`, `save_result`, `get_history`, plus Spotify helpers like `create_spotify_session`, `bulk_insert_spotify_plays`) backed by either SQLite (default) or Azure Cosmos DB
+- `app.py` — Flask routes, provider logic and `run_job` queue consumer
+- `function_app.py` / `host.json` — prefix-free WSGI, Storage Queue and poison triggers
+- `database.py` — SQLite and Azure Cosmos DB persistence, including conditional job writes and `save_spotify_plays`
+- `jobs.py` / `staging.py` — job leases, deletion guards, PKCE state, queue dispatch, private upload grants and seekable Blob reads
 - `static/index.html` — the entire frontend (HTML + CSS + JS in one file)
-- `infra/` — Azure Bicep templates for Container Apps deployment
+- `infra/` — Azure Bicep templates for Linux Functions Flex Consumption
 
 ### Async first-listen lookup pattern
 
-The `/api/first-listen` endpoint returns `202` with a `lookup_id` immediately, then runs the actual lookup in a background thread. The client polls `/api/lookup-progress?lookup_id=` for status updates. Progress state lives in the in-memory `LOOKUP_PROGRESS` dict (not in the database). In tests, use the `_await_first_listen()` helper to handle this polling.
+Spotify-only and cache hits are synchronous. Last.fm misses return `202` with a server-generated `lookup_id`; poll `/api/lookup-progress?lookup_id=` with the same owner cookie. Queue only opaque IDs. Plain Flask consumes inline; Functions uses `lookups` and `imports`. Never launch detached work after a response. Tests use `_await_first_listen()` and `_stage_upload()`.
 
 ### First-listen resolution strategy (in order)
 
@@ -48,11 +50,11 @@ The `/api/first-listen` endpoint returns `202` with a `lookup_id` immediately, t
 
 ### Database abstraction
 
-`database.py` exposes backend-agnostic functions. Backend selection is automatic: if `COSMOS_CONNECTION_STRING` (or `COSMOS_ENDPOINT` + `COSMOS_KEY`) is set, Cosmos is used; otherwise SQLite. Both backends share identical function signatures. Text matching is case-insensitive throughout. The Cosmos deployment uses four containers: `searches` (cache + history), `spotify_profiles` (90-day TTL, refreshed via `SPOTIFY_TOUCH_INTERVAL_SECONDS`), `spotify_plays` (per-user imported listening history, written via `bulk_insert_spotify_plays` with a thread pool sized by `SPOTIFY_BULK_INSERT_WORKERS`), and `spotify_sessions` (30-day rolling TTL).
+`COSMOS_CONNECTION_STRING` or `COSMOS_ENDPOINT` + `COSMOS_KEY` select Cosmos. SQLite is local only; Azure requires Cosmos. Keep the existing `searches`, `spotify_profiles`, `spotify_plays`, and `spotify_sessions` identities, partition keys and TTLs. The `jobs` container uses `/id`, conditional writes and per-record TTL. Preserve batch receipts for idempotent retries.
 
 ### Spotify integration
 
-OAuth handshake at `/api/spotify/login` → `/api/spotify/callback`; identity is the Spotify user id returned by `/me`. Refresh tokens are encrypted at rest with `SPOTIFY_TOKEN_ENCRYPTION_KEY` (Fernet). The browser only holds a `spotify_session` cookie that maps to a row in the `spotify_sessions` container. Users can either upload their Spotify "Extended Streaming History" zip via `/api/spotify/upload` (filtered by `SPOTIFY_MIN_MS_PLAYED = 30_000` ms) or pull recently-played tracks via `/api/spotify/sync`. Upload progress lives in an in-memory dict polled via `/api/spotify/import-progress`, mirroring the first-listen lookup pattern.
+`/api/spotify/login` → `/api/spotify/callback` consumes shared single-use PKCE state. Keep `SPOTIFY_TOKEN_ENCRYPTION_KEY` (Fernet), the `spotify_session` cookie and its server-side SHA-256 hash stable. Trust the verified session, not a supplied profile or job ID. Use `/api/spotify/upload/init`, direct create-only PUTs, `/finalize` and `/api/spotify/import-progress`. Preserve the 30-second filter, cancellation and deletion fences. Never log user history, OAuth data or signed URLs.
 
 ### Artist first-listen
 
@@ -65,4 +67,4 @@ Track lookups *update* an existing artist first-listen cache entry if the track'
 - **Text normalization** uses `casefold()` and whitespace collapsing (see `normalize_lastfm_text` in `app.py` and `_normalize_lookup_value` in `database.py`)
 - **Test classes** group tests by feature area (e.g., `TestFirstListen`, `TestHistory`, `TestArtistFirstListenEndpoint`)
 - **Environment config** via `.env` file loaded with `python-dotenv`; see `.env.example` for all variables
-- **Deployment** uses Azure Developer CLI (`azd up`) targeting Azure Container Apps; CI/CD in `.github/workflows/azure-aca-deploy.yml`
+- **Deployment**: see README for isolated native host smoke tests, manual OIDC ZIP release and rollback. Provisioning, production auth/DNS and retirement require separate explicit approvals.

@@ -6,7 +6,7 @@ targetScope = 'subscription'
 param environmentName string
 
 @minLength(1)
-@description('Primary location for all resources.')
+@description('Use the original environment location to preserve the Cosmos account name.')
 param location string
 
 @description('Last.fm API key.')
@@ -27,23 +27,18 @@ param spotifyRedirectUri string = ''
 @secure()
 param spotifyTokenEncryptionKey string = ''
 
-@description('Custom domain hostname to bind to the Container App (e.g. musictimetraveler.jetzlstorfer.org). Leave empty to skip.')
+@description('Optional approved hostname for direct browser uploads. Does not bind or move the domain.')
 param customDomainName string = ''
-
-@description('Resource ID of the managed certificate in the Container Apps Environment for the custom domain. Leave empty to skip.')
-param customDomainCertificateId string = ''
 
 var tags = { 'azd-env-name': environmentName }
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
 
-resource rg 'Microsoft.Resources/resourceGroups@2022-09-01' = {
+resource rg 'Microsoft.Resources/resourceGroups@2022-09-01' existing = {
   name: 'rg-${environmentName}'
-  location: location
-  tags: tags
 }
 
 module resources 'resources.bicep' = {
-  name: 'resources'
+  name: 'functions-${resourceToken}'
   scope: rg
   params: {
     environmentName: environmentName
@@ -56,12 +51,11 @@ module resources 'resources.bicep' = {
     spotifyRedirectUri: spotifyRedirectUri
     spotifyTokenEncryptionKey: spotifyTokenEncryptionKey
     customDomainName: customDomainName
-    customDomainCertificateId: customDomainCertificateId
   }
 }
 
-output AZURE_CONTAINER_REGISTRY_ENDPOINT string = resources.outputs.AZURE_CONTAINER_REGISTRY_ENDPOINT
-output AZURE_CONTAINER_REGISTRY_NAME string = resources.outputs.AZURE_CONTAINER_REGISTRY_NAME
-output SERVICE_WEB_URI string = resources.outputs.SERVICE_WEB_URI
+output AZURE_RESOURCE_GROUP string = rg.name
+output AZURE_FUNCTIONAPP_NAME string = resources.outputs.AZURE_FUNCTIONAPP_NAME
+output SERVICE_FUNCTIONS_URI string = resources.outputs.SERVICE_FUNCTIONS_URI
 output AZURE_COSMOS_DB_ACCOUNT_NAME string = resources.outputs.AZURE_COSMOS_DB_ACCOUNT_NAME
 output AZURE_COSMOS_DB_ENDPOINT string = resources.outputs.AZURE_COSMOS_DB_ENDPOINT

@@ -1,36 +1,31 @@
 import hashlib
-import io
-import json as _json
 import logging
 import os
 import re
 import secrets
-import tempfile
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 from math import ceil
-from threading import Lock, Thread
+from threading import Lock
 from urllib.parse import quote, unquote
 from zoneinfo import ZoneInfo
 
+import ijson
 import requests
+from azure.core.exceptions import AzureError
 from dotenv import load_dotenv
 from flask import Flask, abort, jsonify, request, send_from_directory
 from flask import redirect as _flask_redirect
 
 import database as db
-
-try:
-    import ijson  # type: ignore
-except ImportError:  # pragma: no cover - optional dep, falls back to json
-    ijson = None
+import jobs
+import staging
 
 load_dotenv()
 
-# Cap multipart uploads at 500 MB so multi-year Spotify exports fit comfortably.
-MAX_UPLOAD_BYTES = 500 * 1024 * 1024
+MAX_UPLOAD_BYTES = staging.MAX_BYTES
 
 # Anti zip-bomb caps for Spotify uploads.
 MAX_TOTAL_UNCOMPRESSED_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
@@ -73,8 +68,6 @@ LASTFM_LIBRARY_TIMEZONE = (
 )
 LIBRARY_PAGE_SIZE = 50
 RECENT_TRACKS_PAGE_SIZE = 200
-LOOKUP_PROGRESS_TTL_SECONDS = 15 * 60
-LOOKUP_PROGRESS_DONE_TTL_SECONDS = 5 * 60
 SCRAPE_RETRY_ATTEMPTS = 3
 SCRAPE_TIMEOUT_SECONDS = 20
 TRACK_PAGE_DATE_RE = re.compile(
@@ -84,27 +77,10 @@ TRACK_PAGE_PAGINATION_RE = re.compile(r'href="\?page=(\d+)"')
 # Matches Last.fm library links of the form /music/Artist/_/TrackName.
 # The anchored /music/ prefix and restricted character classes prevent ReDoS.
 TRACK_LINK_IN_ARTIST_PAGE_RE = re.compile(r'href="/music/[^/]+/_/([^"?#/]+)"')
-# Matches yearly scrobble counts in the artist library Date Range chart.
-# Each entry is a <a> tag containing a year and the count is in a sibling element.
-ARTIST_YEAR_CHART_RE = re.compile(
-    r'data-value="(\d+)"[^>]*>(\d{4})<'
-)
 
 
 # Last.fm returns this hash for the default "star" placeholder — treat as no image
 LASTFM_PLACEHOLDER_HASH = "2a96cbd8b46e442fc41c2b86b821562f"
-LOOKUP_PROGRESS: dict[str, dict] = {}
-LOOKUP_PROGRESS_LOCK = Lock()
-
-# ---- Spotify import jobs (async upload pipeline) ---------------------------
-# Spotify imports run in a background thread so the HTTP request doesn't sit
-# open for minutes (Azure Container Apps ingress kills requests after ~4 min,
-# producing 504s for large libraries). The client receives a job_id and polls
-# /api/spotify/import-progress for status.
-SPOTIFY_IMPORT_JOBS: dict[str, dict] = {}
-SPOTIFY_IMPORT_JOBS_LOCK = Lock()
-SPOTIFY_IMPORT_JOB_TTL_SECONDS = 30 * 60
-SPOTIFY_IMPORT_JOB_DONE_TTL_SECONDS = 10 * 60
 
 
 def is_placeholder(url: str) -> bool:
@@ -185,27 +161,6 @@ def extract_artist_name(value) -> str:
     return str(value or "")
 
 
-def lookup_context(username: str, artist: str, track: str) -> str:
-    return f"user={username!r} artist={artist!r} track={track!r}"
-
-
-def cleanup_lookup_progress(now: float | None = None) -> None:
-    now = now or time.time()
-    stale_lookup_ids = []
-    for lookup_id, payload in LOOKUP_PROGRESS.items():
-        updated_at = payload.get("updated_at", now)
-        ttl = (
-            LOOKUP_PROGRESS_DONE_TTL_SECONDS
-            if payload.get("active") is False
-            else LOOKUP_PROGRESS_TTL_SECONDS
-        )
-        if now - updated_at > ttl:
-            stale_lookup_ids.append(lookup_id)
-
-    for lookup_id in stale_lookup_ids:
-        LOOKUP_PROGRESS.pop(lookup_id, None)
-
-
 def progress_percent(pages_checked: int | None, pages_total: int | None) -> int | None:
     if not pages_checked or not pages_total:
         return None
@@ -214,106 +169,16 @@ def progress_percent(pages_checked: int | None, pages_total: int | None) -> int 
     return max(0, min(100, round((pages_checked / pages_total) * 100)))
 
 
-def update_lookup_progress(lookup_id: str | None, **fields) -> None:
-    if not lookup_id:
-        return
-
-    now = time.time()
-    with LOOKUP_PROGRESS_LOCK:
-        cleanup_lookup_progress(now)
-        payload = LOOKUP_PROGRESS.get(lookup_id, {}).copy()
-        payload.update(fields)
-        payload["lookup_id"] = lookup_id
-        payload["updated_at"] = now
-        payload.setdefault("created_at", now)
-        payload.setdefault("active", True)
-
-        pages_checked = payload.get("pages_checked")
-        pages_total = payload.get("pages_total")
-        payload["progress_percent"] = progress_percent(pages_checked, pages_total)
-        LOOKUP_PROGRESS[lookup_id] = payload
-
-
-def finish_lookup_progress(lookup_id: str | None, **fields) -> None:
-    update_lookup_progress(lookup_id, active=False, **fields)
-
-
-def get_lookup_progress_payload(lookup_id: str | None) -> dict | None:
-    if not lookup_id:
-        return None
-
-    with LOOKUP_PROGRESS_LOCK:
-        cleanup_lookup_progress()
-        payload = LOOKUP_PROGRESS.get(lookup_id)
-        return payload.copy() if payload else None
-
-
-def cleanup_spotify_import_jobs(now: float | None = None) -> None:
-    if now is None:
-        now = time.time()
-    expired: list[str] = []
-    for job_id, payload in SPOTIFY_IMPORT_JOBS.items():
-        ttl = (
-            SPOTIFY_IMPORT_JOB_DONE_TTL_SECONDS
-            if not payload.get("active", True)
-            else SPOTIFY_IMPORT_JOB_TTL_SECONDS
+def update_lookup_progress(job, **fields):
+    if job:
+        fields["progress_percent"] = progress_percent(
+            fields.get("pages_checked"), fields.get("pages_total")
         )
-        updated_at = payload.get("updated_at", payload.get("created_at", now))
-        if now - updated_at > ttl:
-            expired.append(job_id)
-    for job_id in expired:
-        SPOTIFY_IMPORT_JOBS.pop(job_id, None)
+        jobs.update(job, **fields)
 
 
-def update_spotify_import_job(job_id: str | None, **fields) -> None:
-    if not job_id:
-        return
-    now = time.time()
-    with SPOTIFY_IMPORT_JOBS_LOCK:
-        cleanup_spotify_import_jobs(now)
-        payload = SPOTIFY_IMPORT_JOBS.get(job_id, {}).copy()
-        for k, v in fields.items():
-            if v is None:
-                continue
-            payload[k] = v
-        payload["job_id"] = job_id
-        payload["updated_at"] = now
-        payload.setdefault("created_at", now)
-        payload.setdefault("active", True)
-        SPOTIFY_IMPORT_JOBS[job_id] = payload
-
-
-def get_spotify_import_job(job_id: str | None) -> dict | None:
-    if not job_id:
-        return None
-    with SPOTIFY_IMPORT_JOBS_LOCK:
-        cleanup_spotify_import_jobs()
-        payload = SPOTIFY_IMPORT_JOBS.get(job_id)
-        return payload.copy() if payload else None
-
-
-def increment_spotify_import_job(job_id: str | None, **deltas) -> None:
-    """Atomically add to numeric counters on a job (e.g. imported, filtered)."""
-    if not job_id:
-        return
-    now = time.time()
-    with SPOTIFY_IMPORT_JOBS_LOCK:
-        payload = SPOTIFY_IMPORT_JOBS.get(job_id)
-        if payload is None:
-            return
-        for k, v in deltas.items():
-            payload[k] = int(payload.get(k, 0)) + int(v)
-        payload["updated_at"] = now
-
-
-def should_log_page_progress(page: int, total_pages: int) -> bool:
-    if total_pages <= 10:
-        return True
-    if page in {1, total_pages}:
-        return True
-    if page <= 3 or page > total_pages - 3:
-        return True
-    return page % 10 == 0
+def finish_lookup_progress(job, **fields):
+    update_lookup_progress(job, active=False, **fields)
 
 
 def scrobble_matches_track(scrobble: dict, track: str, artist: str) -> bool:
@@ -368,7 +233,7 @@ def earliest_scrobble_on_page(scrobbles, track: str, artist: str) -> tuple[str, 
 
 
 def recent_tracks_history_summary(
-    username: str, track: str, artist: str, lookup_id: str | None = None
+    username: str, track: str, artist: str, job: dict | None = None
 ) -> dict | None:
     """Scan recent-track history and return the first play plus the total match count."""
 
@@ -380,14 +245,8 @@ def recent_tracks_history_summary(
     )
     recenttracks = first_page.get("recenttracks", {})
     total_pages = int(recenttracks.get("@attr", {}).get("totalPages", 1) or 1)
-    app.logger.info(
-        "recent-track summary scan started %s total_pages=%s page_size=%s",
-        lookup_context(username, artist, track),
-        total_pages,
-        RECENT_TRACKS_PAGE_SIZE,
-    )
     update_lookup_progress(
-        lookup_id,
+        job,
         stage="recent-track-summary",
         status="Scanning recent-track pages for play count",
         detail="Last.fm did not report a track playcount, so the app is deriving it from recent-track pages.",
@@ -412,17 +271,8 @@ def recent_tracks_history_summary(
         page_matches = matching_scrobbles_on_page(
             data.get("recenttracks", {}).get("track", []), track, artist
         )
-        if page_matches or should_log_page_progress(page, total_pages):
-            app.logger.info(
-                "recent-track summary progress %s page=%s/%s matches_on_page=%s total_matches=%s",
-                lookup_context(username, artist, track),
-                page,
-                total_pages,
-                len(page_matches),
-                total_matches + len(page_matches),
-            )
         update_lookup_progress(
-            lookup_id,
+            job,
             stage="recent-track-summary",
             status="Scanning recent-track pages for play count",
             detail=(
@@ -439,13 +289,8 @@ def recent_tracks_history_summary(
         total_matches += len(page_matches)
 
     if not first_match:
-        app.logger.info(
-            "recent-track summary scan finished with no matches %s total_pages=%s",
-            lookup_context(username, artist, track),
-            total_pages,
-        )
-        finish_lookup_progress(
-            lookup_id,
+        update_lookup_progress(
+            job,
             stage="recent-track-summary-finished",
             status="Recent-track summary finished",
             detail="No matching scrobbles were found while estimating the track history.",
@@ -454,15 +299,9 @@ def recent_tracks_history_summary(
         )
         return None
 
-    app.logger.info(
-        "recent-track summary scan found earliest match %s timestamp=%s total_matches=%s",
-        lookup_context(username, artist, track),
-        first_match["timestamp"],
-        total_matches,
-    )
 
     update_lookup_progress(
-        lookup_id,
+        job,
         stage="recent-track-summary-finished",
         status="Recent-track summary finished",
         detail=(
@@ -481,7 +320,7 @@ def recent_tracks_history_summary(
 
 
 def recent_tracks_first_listen(
-    username: str, track: str, artist: str, lookup_id: str | None = None
+    username: str, track: str, artist: str, job: dict | None = None
 ) -> tuple[str, str] | tuple[None, None]:
     """Find the first play by scanning paginated recent tracks from oldest to newest."""
 
@@ -493,14 +332,8 @@ def recent_tracks_first_listen(
     )
     recenttracks = first_page.get("recenttracks", {})
     total_pages = int(recenttracks.get("@attr", {}).get("totalPages", 1) or 1)
-    app.logger.info(
-        "recent-track fallback scan started %s total_pages=%s page_size=%s",
-        lookup_context(username, artist, track),
-        total_pages,
-        RECENT_TRACKS_PAGE_SIZE,
-    )
     update_lookup_progress(
-        lookup_id,
+        job,
         stage="recent-track-fallback",
         status="Scanning older pages",
         detail="Fallback mode is active: the app is stepping backward through recent-track pages to find the earliest exact scrobble.",
@@ -522,16 +355,8 @@ def recent_tracks_first_listen(
         match = earliest_scrobble_on_page(
             data.get("recenttracks", {}).get("track", []), track, artist
         )
-        if match or should_log_page_progress(page, total_pages):
-            app.logger.info(
-                "recent-track fallback progress %s page=%s/%s match_found=%s",
-                lookup_context(username, artist, track),
-                page,
-                total_pages,
-                bool(match),
-            )
         update_lookup_progress(
-            lookup_id,
+            job,
             stage="recent-track-fallback",
             status="Still scanning older pages",
             detail=(
@@ -541,13 +366,8 @@ def recent_tracks_first_listen(
             pages_total=total_pages,
         )
         if match:
-            app.logger.info(
-                "recent-track fallback resolved first listen %s timestamp=%s",
-                lookup_context(username, artist, track),
-                match[1],
-            )
-            finish_lookup_progress(
-                lookup_id,
+            update_lookup_progress(
+                job,
                 stage="recent-track-fallback-finished",
                 status="Older page scan finished",
                 detail=(
@@ -558,13 +378,8 @@ def recent_tracks_first_listen(
             )
             return match
 
-    app.logger.info(
-        "recent-track fallback finished with no exact match %s total_pages=%s",
-        lookup_context(username, artist, track),
-        total_pages,
-    )
-    finish_lookup_progress(
-        lookup_id,
+    update_lookup_progress(
+        job,
         stage="recent-track-fallback-finished",
         status="Older page scan finished",
         detail=f"Checked all {total_pages} recent-track pages without finding an exact match.",
@@ -579,7 +394,7 @@ def public_library_first_listen_date(
     artist: str,
     track: str,
     total_scrobbles: int,
-    lookup_id: str | None = None,
+    job: dict | None = None,
 ) -> str | None:
     """Scrape the public track page from Last.fm and return the oldest scrobble date.
 
@@ -592,15 +407,9 @@ def public_library_first_listen_date(
         f"{quote(artist, safe='')}/_/{quote(track, safe='')}"
     )
     headers = {"User-Agent": "lastfm-timetraveler/1.0"}
-    context = lookup_context(username, artist, track)
 
-    app.logger.info(
-        "public track page lookup started %s total_scrobbles=%s",
-        context,
-        total_scrobbles,
-    )
     update_lookup_progress(
-        lookup_id,
+        job,
         stage="public-track-page",
         status="Trying the public track page",
         detail="Checking whether Last.fm exposes the oldest visible scrobble on the public track page.",
@@ -610,9 +419,8 @@ def public_library_first_listen_date(
 
     resp = scrape_get(base_url, headers=headers)
     if resp.status_code == 404:
-        app.logger.info("public track page returned 404 %s", context)
         update_lookup_progress(
-            lookup_id,
+            job,
             stage="public-track-page",
             status="Public track page unavailable",
             detail="The public track page returned 404, so the app will fall back to recent-track scanning if needed.",
@@ -620,13 +428,8 @@ def public_library_first_listen_date(
         return None
     resp.raise_for_status()
     if resp.history or "/login" in resp.url:
-        app.logger.info(
-            "public track page redirected before parsing %s final_url=%s; falling back to recent tracks",
-            context,
-            resp.url,
-        )
         update_lookup_progress(
-            lookup_id,
+            job,
             stage="public-track-page",
             status="Public track page requires login",
             detail="Last.fm redirected the older public track page to login, so the app has to scan recent-track pages instead.",
@@ -638,13 +441,8 @@ def public_library_first_listen_date(
     )
     if total_scrobbles > 0:
         page_count = max(page_count, ceil(total_scrobbles / LIBRARY_PAGE_SIZE))
-    app.logger.info(
-        "public track page parsed %s inferred_page_count=%s",
-        context,
-        page_count,
-    )
     update_lookup_progress(
-        lookup_id,
+        job,
         stage="public-track-page",
         status="Trying the public track page",
         detail=(
@@ -655,13 +453,8 @@ def public_library_first_listen_date(
     last_page_html = resp.text
     if page_count > 1:
         last_page_url = f"{base_url}?page={page_count}"
-        app.logger.info(
-            "public track page fetching oldest visible page %s page=%s",
-            context,
-            page_count,
-        )
         update_lookup_progress(
-            lookup_id,
+            job,
             stage="public-track-page",
             status="Trying the public track page",
             detail=f"Fetching public track page {page_count} to look for the oldest visible scrobble.",
@@ -669,14 +462,8 @@ def public_library_first_listen_date(
         last_resp = scrape_get(last_page_url, headers=headers)
         last_resp.raise_for_status()
         if last_resp.history or "/login" in last_resp.url or last_resp.url != last_page_url:
-            app.logger.info(
-                "public track page redirected while fetching oldest visible page %s requested_url=%s final_url=%s; falling back to recent tracks",
-                context,
-                last_page_url,
-                last_resp.url,
-            )
             update_lookup_progress(
-                lookup_id,
+                job,
                 stage="public-track-page",
                 status="Public track page requires login",
                 detail="Last.fm redirected the older public track page to login, so the app has to scan recent-track pages instead.",
@@ -686,22 +473,16 @@ def public_library_first_listen_date(
 
     matches = TRACK_PAGE_DATE_RE.findall(last_page_html)
     if not matches:
-        app.logger.info("public track page exposed no dated scrobbles %s", context)
         update_lookup_progress(
-            lookup_id,
+            job,
             stage="public-track-page",
             status="Public track page has no dated scrobbles",
             detail="The public track page loaded, but it did not expose the oldest exact timestamp needed for this lookup.",
         )
         return None
 
-    app.logger.info(
-        "public track page resolved earliest visible scrobble %s date=%s",
-        context,
-        matches[-1],
-    )
     update_lookup_progress(
-        lookup_id,
+        job,
         stage="public-track-page-finished",
         status="Public track page resolved",
         detail=f"Found an earliest visible scrobble on the public track page: {matches[-1]}.",
@@ -774,18 +555,6 @@ def _oldest_scrobble_on_track_page(
     return oldest_date, oldest_ts
 
 
-def _parse_earliest_scrobble_year(html: str) -> int | None:
-    """Extract the earliest year with scrobbles > 0 from the artist library page."""
-    matches = ARTIST_YEAR_CHART_RE.findall(html)
-    earliest = None
-    for count_str, year_str in matches:
-        if int(count_str) > 0:
-            year = int(year_str)
-            if earliest is None or year < earliest:
-                earliest = year
-    return earliest
-
-
 ARTIST_FIRST_LISTEN_MAX_WORKERS = 5
 
 
@@ -809,33 +578,14 @@ def public_library_artist_first_listen(
         f"{quote(artist, safe='')}"
     )
     headers = {"User-Agent": "lastfm-timetraveler/1.0"}
-    context = lookup_context(username, artist, "")
 
-    app.logger.info(
-        "artist first-listen lookup started %s total_artist_scrobbles=%s",
-        context,
-        total_artist_scrobbles,
-    )
 
     resp = scrape_get(base_url, headers=headers)
     if resp.status_code == 404:
-        app.logger.info("artist library page returned 404 %s", context)
         return None, None, None
     resp.raise_for_status()
     if "/login" in resp.url:
-        app.logger.info(
-            "artist library page redirected to login %s final_url=%s", context, resp.url
-        )
         return None, None, None
-
-    # Parse the earliest year with scrobbles from the Date Range chart.
-    earliest_year = _parse_earliest_scrobble_year(resp.text)
-    if earliest_year:
-        app.logger.info(
-            "artist library page shows earliest scrobble year %s year=%s",
-            context,
-            earliest_year,
-        )
 
     # Collect track names from all pages of the artist library (ordered most→least played).
     all_track_names: list[str] = list(
@@ -855,14 +605,8 @@ def public_library_artist_first_listen(
                 all_track_names.append(t)
 
     if not all_track_names:
-        app.logger.info("artist library page listed no tracks %s", context)
         return None, None, None
 
-    app.logger.info(
-        "artist first-listen checking per-track pages %s tracks_found=%s",
-        context,
-        len(all_track_names),
-    )
 
     best_date: str | None = None
     best_ts: str | None = None
@@ -882,11 +626,6 @@ def public_library_artist_first_listen(
             try:
                 date, ts = future.result()
             except Exception:
-                app.logger.debug(
-                    "artist first-listen track page failed %s track=%s",
-                    context,
-                    track_encoded,
-                )
                 continue
             if date and ts:
                 if best_ts is None or int(ts) < int(best_ts):
@@ -895,15 +634,8 @@ def public_library_artist_first_listen(
                     best_track = unquote(track_encoded.replace("+", " "))
 
     if best_date:
-        app.logger.info(
-            "artist first-listen resolved %s date=%s track=%s",
-            context,
-            best_date,
-            best_track,
-        )
         return best_date, best_ts, best_track
 
-    app.logger.info("artist first-listen found no dated scrobbles %s", context)
     return None, None, None
 
 
@@ -940,9 +672,7 @@ def _find_and_store_artist_first_listen(username: str, artist: str) -> dict:
         if result[0] is not None:
             date, timestamp, track_name = result
     except Exception:
-        app.logger.exception(
-            "artist library page lookup failed user=%r artist=%r", username, artist
-        )
+        app.logger.error("Artist library page lookup failed")
 
     db.save_artist_first_listen(
         username=username,
@@ -962,13 +692,6 @@ def _find_and_store_artist_first_listen(username: str, artist: str) -> dict:
 # Spotify Extended Streaming History support
 # ---------------------------------------------------------------------------
 
-# Pending OAuth state -> code_verifier (PKCE). Lives in memory only; if a
-# worker is killed mid-flow the user just retries login.
-SPOTIFY_OAUTH_PENDING: dict[str, dict] = {}
-SPOTIFY_OAUTH_PENDING_LOCK = Lock()
-
-# Per-user access-token cache. Single-worker gunicorn (--workers 1) means a
-# plain dict is safe; if scaled out, drop this and refresh per request.
 SPOTIFY_ACCESS_TOKENS: dict[str, dict] = {}
 SPOTIFY_ACCESS_TOKENS_LOCK = Lock()
 
@@ -1009,16 +732,6 @@ def _spotify_pkce_pair() -> tuple[str, str]:
     return verifier, challenge
 
 
-def _cleanup_oauth_states(now: float | None = None) -> None:
-    now = now or time.time()
-    expired = [
-        s for s, payload in SPOTIFY_OAUTH_PENDING.items()
-        if now - payload.get("created_at", 0) > SPOTIFY_OAUTH_STATE_TTL_SECONDS
-    ]
-    for s in expired:
-        SPOTIFY_OAUTH_PENDING.pop(s, None)
-
-
 def _read_spotify_session_id() -> str:
     return (request.cookies.get(SPOTIFY_SESSION_COOKIE) or "").strip()
 
@@ -1037,6 +750,14 @@ def _require_spotify_session() -> str:
     if not profile_id:
         abort(401, description="Spotify login required.")
     return profile_id
+
+
+def _requested_profile():
+    profile = _current_spotify_user() or ""
+    requested = request.args.get("profile_id", "").strip()
+    if requested and requested != profile:
+        abort(403, description="Spotify profile does not match this session.")
+    return profile
 
 
 def _spotify_request_token(payload: dict) -> dict:
@@ -1058,7 +779,7 @@ def _spotify_request_token(payload: dict) -> dict:
         timeout=15,
     )
     if resp.status_code != 200:
-        app.logger.warning("spotify token endpoint returned %s: %s", resp.status_code, resp.text[:300])
+        app.logger.warning("Spotify token endpoint returned HTTP %s", resp.status_code)
         try:
             body = resp.json()
         except Exception:
@@ -1177,86 +898,6 @@ def _spotify_play_from_entry(entry: dict) -> dict | None:
     }
 
 
-def _iter_spotify_entries(stream, *, size_hint: int | None = None):
-    """Yield decoded JSON objects from a Spotify history file streamed from *stream*.
-
-    Uses ``ijson`` for large payloads when available; falls back to ``json.load``
-    for smaller files or when ``ijson`` is missing.
-    """
-    use_streaming = ijson is not None and (size_hint is None or size_hint > 25 * 1024 * 1024)
-    if use_streaming:
-        try:
-            for item in ijson.items(stream, "item"):
-                yield item
-            return
-        except Exception:
-            # Streaming parser may have consumed part of the buffer; fall through
-            # to a last-ditch json.load below by re-reading from current position.
-            try:
-                stream.seek(0)
-            except Exception:
-                return
-    try:
-        data = _json.load(stream)
-    except Exception:
-        return
-    if isinstance(data, list):
-        for item in data:
-            yield item
-
-
-def _spotify_import_file(
-    profile_id: str,
-    filename: str,
-    stream,
-    *,
-    size_hint: int | None = None,
-    progress_cb=None,
-) -> tuple[int, int, int]:
-    """Import a single Spotify JSON file. Returns (imported, filtered, total_entries).
-
-    `progress_cb`, if given, is called as `progress_cb(imported_delta, filtered_delta)`
-    after every batch so callers can stream incremental progress.
-    """
-    batch: list[dict] = []
-    imported = 0
-    filtered = 0
-    total = 0
-    for entry in _iter_spotify_entries(stream, size_hint=size_hint):
-        total += 1
-        play = _spotify_play_from_entry(entry)
-        if play is None:
-            filtered += 1
-            if progress_cb is not None:
-                progress_cb(0, 1)
-            continue
-        batch.append(play)
-        if len(batch) >= 1000:
-            inserted = db.save_spotify_plays(profile_id, batch)
-            imported += inserted
-            if progress_cb is not None:
-                progress_cb(inserted, 0)
-            batch = []
-    if batch:
-        inserted = db.save_spotify_plays(profile_id, batch)
-        imported += inserted
-        if progress_cb is not None:
-            progress_cb(inserted, 0)
-    app.logger.info(
-        "spotify import file finished file=%r entries=%s imported=%s filtered=%s",
-        filename,
-        total,
-        imported,
-        filtered,
-    )
-    return imported, filtered, total
-
-
-def _looks_like_spotify_zip(name: str, head_bytes: bytes) -> bool:
-    if name.lower().endswith(".zip"):
-        return True
-    return head_bytes.startswith(b"PK\x03\x04")
-
 
 def _safe_zip_member(member: zipfile.ZipInfo) -> bool:
     """Reject suspicious zip members (path traversal, absolute paths)."""
@@ -1279,49 +920,170 @@ def _spotify_member_is_history(name: str) -> bool:
     return bool(SPOTIFY_FILENAME_RE.search(base))
 
 
-def _spotify_import_zip(
-    profile_id: str,
-    filename: str,
-    stream,
-    *,
-    progress_cb=None,
-) -> tuple[int, int, int]:
-    """Import a Spotify ZIP archive. Returns (imported, filtered, files_processed)."""
-    imported = 0
-    filtered = 0
-    files_processed = 0
-    total_uncompressed = 0
-    # zipfile needs a seekable stream; load the upload into memory (capped by
-    # MAX_CONTENT_LENGTH so this is bounded).
-    blob = stream.read()
-    bio = io.BytesIO(blob)
+def _history_entries(stream):
+    # Bound even a single malformed JSON value that never yields an item.
+    class Reader:
+        pending = 0
+        started = False
+
+        def read(self, size):
+            chunk = stream.read(size)
+            self.pending += len(chunk)
+            if self.pending > 1024 * 1024:
+                raise staging.InvalidUpload("JSON record exceeds 1 MiB.")
+            if not self.started and chunk.strip():
+                if not chunk.lstrip().startswith(b"["):
+                    raise staging.InvalidUpload("Expected a JSON array.")
+                self.started = True
+            return chunk
+
+    reader = Reader()
+    for item in ijson.items(reader, "item"):
+        reader.pending = 0
+        if not isinstance(item, dict):
+            raise staging.InvalidUpload("Expected Spotify history records.")
+        yield item
+
+
+def _archive_entries(stream, expanded):
+    # ZipFile materializes the directory on open, so cap it before parsing.
+    end = zipfile._EndRecData(stream)
+    if not end or end[zipfile._ECD_SIZE] > 4 * 1024 * 1024 or end[zipfile._ECD_ENTRIES_TOTAL] > 4096:
+        raise staging.InvalidUpload("Invalid or oversized ZIP directory.")
+    with zipfile.ZipFile(stream) as archive:
+        members = archive.infolist()
+        expanded += sum(m.file_size for m in members)
+        if expanded > MAX_TOTAL_UNCOMPRESSED_BYTES:
+            raise staging.InvalidUpload("Uncompressed upload exceeds 2 GiB.")
+        found = False
+        for member in members:
+            if member.is_dir():
+                continue
+            if not _safe_zip_member(member) or member.file_size > MAX_PER_ENTRY_UNCOMPRESSED_BYTES:
+                raise staging.InvalidUpload("Unsafe or oversized ZIP entry.")
+            if not _spotify_member_is_history(member.filename):
+                continue
+            if member.flag_bits & 1 or member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+                raise staging.InvalidUpload("Encrypted or unsupported ZIP entry.")
+            found = True
+            with archive.open(member) as inner:
+                yield from _history_entries(inner)
+        if not found:
+            raise staging.InvalidUpload("No Spotify streaming history in ZIP.")
+    return expanded
+
+
+def _run_spotify_import_job(job):
+    profile = job["owner"]
+    files = job["inputs"]["files"]
+    for index in range(job["progress"]["files_done"], len(files)):
+        jobs.update(job, stage="importing", current_file=f"File {index + 1}")
+        expanded = job.get("expanded", 0)
+        with staging.open_file(job, index) as stream:
+            if files[index]["zip"]:
+                entries = _archive_entries(stream, expanded)
+            else:
+                expanded += files[index]["size"]
+                if expanded > MAX_TOTAL_UNCOMPRESSED_BYTES:
+                    raise staging.InvalidUpload("Uncompressed upload exceeds 2 GiB.")
+                entries = _history_entries(stream)
+            offset = job.get("offset", 0)
+            for _ in range(offset):
+                next(entries)
+            while True:
+                batch = []
+                count = 0
+                try:
+                    for _ in range(500):
+                        play = _spotify_play_from_entry(next(entries))
+                        count += 1
+                        if play:
+                            batch.append(play)
+                except StopIteration as done:
+                    if done.value is not None:
+                        expanded = done.value
+                if not count:
+                    break
+                receipt = f"{job['id']}:{index}:{offset}"
+                with jobs.write_guard(job["subject"], job):
+                    inserted = db.save_spotify_plays(profile, batch, batch_id=receipt)
+                    offset += count
+                    job["offset"] = offset
+                    progress = job["progress"]
+                    jobs.update(job, imported=progress["imported"] + inserted,
+                                filtered=progress["filtered"] + count - len(batch))
+                if count < 500:
+                    break
+        job.update(offset=0, expanded=expanded)
+        jobs.update(job, files_done=index + 1)
+    jobs.update(job, active=False, stage="done", current_file="", stats=db.get_spotify_stats(profile))
+
+
+def run_job(key, kind, *, poison=False):
+    """Queue entry point. A stale worker cannot overwrite a newer lease or cancellation."""
+    job = jobs.get(key, kind)
+    if not job or job["progress"]["stage"] == "uploading":
+        return
+    if not job["progress"]["active"]:
+        if kind == "imports":
+            staging.cleanup(job)
+        return
+    if job["lease"] > time.time():
+        raise jobs.Busy
     try:
-        with zipfile.ZipFile(bio) as zf:
-            for member in zf.infolist():
-                if not _safe_zip_member(member):
-                    app.logger.warning("spotify zip rejected unsafe entry name=%r", member.filename)
-                    continue
-                if member.file_size > MAX_PER_ENTRY_UNCOMPRESSED_BYTES:
-                    abort(413, description=f"Zip entry {member.filename!r} exceeds size limit.")
-                total_uncompressed += member.file_size
-                if total_uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES:
-                    abort(413, description="Zip uncompressed size exceeds limit.")
-                if not _spotify_member_is_history(member.filename):
-                    continue
-                with zf.open(member) as inner:
-                    fi, ff, _ = _spotify_import_file(
-                        profile_id,
-                        f"{filename}::{member.filename}",
-                        inner,
-                        size_hint=member.file_size,
-                        progress_cb=progress_cb,
+        if poison or job["attempt"] >= jobs.MAX_ATTEMPTS:
+            jobs.fail(job, "Retry limit reached. Please try again.")
+        else:
+            job.update(attempt=job["attempt"] + 1, lease=time.time() + jobs.LEASE)
+            jobs.update(job)
+            try:
+                if kind == "imports":
+                    _run_spotify_import_job(job)
+                else:
+                    started = time.perf_counter()
+                    _do_first_listen_lookup(
+                        **job["inputs"], job=job,
+                        elapsed_ms=lambda: int((time.perf_counter() - started) * 1000),
                     )
-                imported += fi
-                filtered += ff
-                files_processed += 1
-    except zipfile.BadZipFile:
-        abort(400, description=f"Uploaded file {filename!r} is not a valid ZIP archive.")
-    return imported, filtered, files_processed
+            except staging.InvalidUpload as exc:
+                jobs.fail(job, str(exc))
+            except (zipfile.BadZipFile, ijson.JSONError, UnicodeDecodeError, EOFError):
+                jobs.fail(job, "Invalid or incomplete Spotify history file.")
+            except db.JobConflict:
+                raise
+            except Exception as exc:
+                app.logger.error("Worker failed: %s", type(exc).__name__)
+                if not jobs.local() and job["attempt"] < jobs.MAX_ATTEMPTS:
+                    job["lease"] = 0
+                    jobs.update(job, stage="retrying", active=True)
+                    raise RuntimeError("Job will be retried") from None
+                jobs.fail(job, "Processing failed. Please try again.")
+    except db.JobConflict:
+        # Lost a conditional update to another delivery, cancellation or deletion.
+        return
+    if kind == "imports":
+        staging.cleanup(job)
+
+
+def _submit(job):
+    try:
+        jobs.enqueue(job, run_job)
+    except (AzureError, OSError, RuntimeError):
+        jobs.fail(job, "Queue unavailable. Please retry.")
+        if job["kind"] == "imports":
+            staging.cleanup(job)
+        abort(503, description="Queue unavailable. Please retry.")
+
+
+@app.errorhandler(db.JobConflict)
+@app.errorhandler(jobs.Busy)
+def _job_conflict(exc):
+    return jsonify(ok=False, error="Work is in progress or has changed. Retry shortly."), 409
+
+
+@app.errorhandler(staging.InvalidUpload)
+def _invalid_upload(exc):
+    return jsonify(ok=False, error=str(exc)), 400
 
 
 @app.errorhandler(413)
@@ -1354,39 +1116,20 @@ def _unauthorized_json(exc):
 def _server_error_json(exc):
     """Return a JSON 500 for /api/ routes so the UI can surface a useful message."""
     if request.path.startswith("/api/"):
-        # exc.original_exception is set when the handler is invoked from an
-        # uncaught exception (Flask >=2.0). Fall back to the description.
-        original = getattr(exc, "original_exception", None) or exc
-        message = str(original) or original.__class__.__name__
-        return jsonify({
-            "ok": False,
-            "error": f"Server error: {message}",
-            "exception_type": original.__class__.__name__,
-        }), 500
+        return jsonify(ok=False, error="Internal server error."), 500
     return exc
 
 
 @app.errorhandler(Exception)
 def _unhandled_exception_json(exc):
-    """Catch-all for unhandled exceptions on /api/ routes.
-
-    Flask's default behavior is to render an HTML error page, which the JS
-    UI cannot parse — the user just sees a generic "HTTP 500". This handler
-    logs the full traceback and returns a JSON body with the exception type
-    and message so the UI can show something useful.
-    """
-    if not request.path.startswith("/api/"):
-        raise exc
-    # Re-raise HTTPException-derived errors so their own handlers run.
+    """Never echo SDK exceptions: they can contain credentials or signed URLs."""
     from werkzeug.exceptions import HTTPException
     if isinstance(exc, HTTPException):
+        if request.path.startswith("/api/"):
+            return jsonify(ok=False, error=exc.description), exc.code
         return exc
-    app.logger.exception("unhandled exception on %s", request.path)
-    return jsonify({
-        "ok": False,
-        "error": f"Server error: {exc}" if str(exc) else f"Server error: {exc.__class__.__name__}",
-        "exception_type": exc.__class__.__name__,
-    }), 500
+    app.logger.error("Request failed: %s", type(exc).__name__)
+    return jsonify(ok=False, error="Internal server error."), 500
 
 
 def _redirect(location: str):
@@ -1412,13 +1155,7 @@ def spotify_login():
     state = secrets.token_urlsafe(32)
     verifier, challenge = _spotify_pkce_pair()
     next_path = _safe_next_path(request.args.get("next"), default="/")
-    with SPOTIFY_OAUTH_PENDING_LOCK:
-        _cleanup_oauth_states()
-        SPOTIFY_OAUTH_PENDING[state] = {
-            "code_verifier": verifier,
-            "created_at": time.time(),
-            "next_path": next_path,
-        }
+    jobs.put_state(state, verifier, next_path, SPOTIFY_OAUTH_STATE_TTL_SECONDS)
     from urllib.parse import urlencode
     params = urlencode({
         "client_id": SPOTIFY_CLIENT_ID,
@@ -1442,21 +1179,19 @@ def spotify_callback():
         return jsonify({"ok": False, "error": "Spotify login is not configured."}), 503
     error = (request.args.get("error") or "").strip()
     fallback_next = _safe_next_path(request.args.get("next"), default="/")
-    if error:
-        return _redirect(f"{fallback_next}?spotify_error={quote(error)}")
     code = (request.args.get("code") or "").strip()
     state = (request.args.get("state") or "").strip()
-    if not code or not state:
+    if not (code or error) or not state:
         return jsonify({"ok": False, "error": "Missing code or state."}), 400
-    with SPOTIFY_OAUTH_PENDING_LOCK:
-        _cleanup_oauth_states()
-        pending = SPOTIFY_OAUTH_PENDING.pop(state, None)
+    pending = jobs.consume_state(state)
     if not pending:
         return jsonify({
             "ok": False,
             "error": "OAuth state is unknown or expired. Please retry login.",
         }), 400
     next_path = _safe_next_path((pending or {}).get("next_path"), default=fallback_next)
+    if error:
+        return _redirect(f"{next_path}?spotify_error={quote(error)}")
     try:
         token_resp = _spotify_request_token({
             "grant_type": "authorization_code",
@@ -1522,7 +1257,7 @@ def spotify_callback():
         SPOTIFY_SESSION_COOKIE,
         session_id,
         max_age=SPOTIFY_SESSION_COOKIE_MAX_AGE,
-        secure=request.is_secure,
+        secure=request.is_secure or db.production(),
         httponly=True,
         samesite="Lax",
         path="/",
@@ -1540,160 +1275,99 @@ def spotify_logout():
     return resp
 
 
-@app.route("/api/spotify/upload", methods=["POST"])
+def _upload_request():
+    profile = _require_spotify_session()
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        abort(400, description="Expected upload metadata.")
+    return profile, data
+
+
+def _owned_import(profile, key):
+    job = jobs.get(key, "imports")
+    if not job:
+        abort(404, description="Unknown or expired job_id")
+    if job["owner"] != profile:
+        abort(403, description="Job belongs to a different user.")
+    return job
+
+
+def _check_grant(job):
+    if job["progress"]["stage"] != "uploading":
+        abort(409, description="Upload is no longer accepting files.")
+    if job["inputs"]["deadline"] <= time.time():
+        jobs.fail(job, "Upload expired. Please start again.")
+        staging.cleanup(job)
+        abort(410, description="Upload expired. Please start again.")
+
+
+@app.post("/api/spotify/upload")
 def spotify_upload():
-    """Import Spotify Extended Streaming History from JSON or ZIP files.
+    _require_spotify_session()
+    return jsonify(ok=False, error="Refresh this page to use direct uploads, then select your files again."), 410
 
-    Multipart form fields:
-      - files: one or more uploaded files (.json or .zip)
 
-    Identity comes from the session cookie set by /api/spotify/callback.
-    Spotify user id (returned by /me) is the partition key for all stored
-    data, so the same Spotify login on any device sees the same imports.
-
-    The actual parse + DB import happens in a background thread because
-    large libraries can easily take longer than Azure Container Apps' ingress
-    timeout (~4 min). Returns HTTP 202 + `{job_id}`; client polls
-    /api/spotify/import-progress for status.
-    """
-    profile_id = _require_spotify_session()
-
-    files = request.files.getlist("files")
-    if not files:
-        return jsonify({"ok": False, "error": "At least one file is required"}), 400
-
-    # Stream uploads to temp files so the worker thread can read them after
-    # the request has returned. We accept .json and .zip; anything else is
-    # skipped silently with a log line (matching previous behavior).
-    saved: list[tuple[str, str, bool]] = []  # (filename, tmp_path, is_zip)
+@app.post("/api/spotify/upload/init")
+def spotify_upload_init():
+    profile, data = _upload_request()
+    files = staging.manifest(data.get("files"))
+    inputs = {"files": files, "deadline": time.time() + staging.GRANT_SECONDS}
+    job = jobs.create("imports", profile, profile, inputs, stage="uploading",
+                      files_total=len(files), files_done=0, current_file="",
+                      imported=0, filtered=0, error="")
     try:
-        for f in files:
-            if not f or not f.filename:
-                continue
-            head = f.stream.read(4)
-            try:
-                f.stream.seek(0)
-            except Exception:
-                # Wrap so the rest of the read still succeeds when we copy below.
-                rest = f.stream.read()
-                f.stream = io.BytesIO(head + rest)  # type: ignore[attr-defined]
-            is_zip = _looks_like_spotify_zip(f.filename, head)
-            is_json = (not is_zip) and f.filename.lower().endswith(".json")
-            if not (is_zip or is_json):
-                app.logger.info("spotify upload skipped unsupported file=%r", f.filename)
-                continue
-            suffix = ".zip" if is_zip else ".json"
-            tmp = tempfile.NamedTemporaryFile(prefix="spotify-upload-", suffix=suffix, delete=False)
-            try:
-                while True:
-                    chunk = f.stream.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    tmp.write(chunk)
-            finally:
-                tmp.close()
-            saved.append((f.filename, tmp.name, is_zip))
-    except Exception as exc:
-        for _, path, _is_zip in saved:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-        app.logger.exception("spotify upload failed to buffer files profile_id=%r", profile_id)
-        return jsonify({"ok": False, "error": f"Could not read upload: {exc}"}), 500
-
-    if not saved:
-        return jsonify({"ok": False, "error": "No supported files in upload (.json or .zip required)"}), 400
-
-    job_id = secrets.token_urlsafe(16)
-    update_spotify_import_job(
-        job_id,
-        profile_id=profile_id,
-        active=True,
-        stage="queued",
-        files_total=len(saved),
-        files_done=0,
-        current_file="",
-        imported=0,
-        filtered=0,
-        error="",
-    )
-
-    worker = Thread(
-        target=_run_spotify_import_job,
-        args=(job_id, profile_id, saved),
-        name=f"spotify-import-{job_id}",
-        daemon=True,
-    )
-    worker.start()
-
-    resp = jsonify({
-        "ok": True,
-        "job_id": job_id,
-        "files_queued": len(saved),
-    })
-    resp.status_code = 202
-    return resp
+        uploads = staging.grants(job)
+    except AzureError:
+        jobs.fail(job, "Storage unavailable.")
+        abort(503, description="Storage unavailable. Please retry.")
+    response = jsonify(ok=True, job_id=job["id"], uploads=uploads)
+    response.cache_control.no_store = True
+    return response
 
 
-def _run_spotify_import_job(job_id: str, profile_id: str, saved: list[tuple[str, str, bool]]) -> None:
-    """Background worker that parses uploaded files and writes to the DB."""
-    update_spotify_import_job(job_id, stage="importing")
-
-    def _bump(imported_delta: int, filtered_delta: int) -> None:
-        if imported_delta or filtered_delta:
-            increment_spotify_import_job(
-                job_id,
-                imported=imported_delta,
-                filtered=filtered_delta,
-            )
-
-    files_done = 0
+@app.put("/api/spotify/upload/local/<key>/<int:index>")
+def spotify_upload_local(key, index):
+    if not jobs.local():
+        abort(404)
+    job = _owned_import(_require_spotify_session(), key)
+    _check_grant(job)
+    files = job["inputs"]["files"]
+    if index >= len(files) or request.content_length != files[index]["size"]:
+        abort(400, description="Wrong file or size.")
     try:
-        for filename, path, is_zip in saved:
-            update_spotify_import_job(job_id, current_file=filename)
-            try:
-                with open(path, "rb") as fh:
-                    if is_zip:
-                        _spotify_import_zip(profile_id, filename, fh, progress_cb=_bump)
-                    else:
-                        _spotify_import_file(
-                            profile_id,
-                            filename,
-                            fh,
-                            size_hint=os.path.getsize(path),
-                            progress_cb=_bump,
-                        )
-            finally:
-                try:
-                    os.unlink(path)
-                except OSError:
-                    pass
-            files_done += 1
-            update_spotify_import_job(job_id, files_done=files_done)
-    except Exception as exc:
-        app.logger.exception("spotify import job failed job_id=%s profile_id=%r", job_id, profile_id)
-        update_spotify_import_job(
-            job_id,
-            stage="error",
-            active=False,
-            error=str(exc) or exc.__class__.__name__,
-        )
-        for _, path, _is_zip in saved:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-        return
+        etag = staging.put_local(job, index, request.stream)
+    except FileExistsError:
+        abort(412)
+    return "", 201, {"ETag": etag}
 
-    stats = db.get_spotify_stats(profile_id)
-    update_spotify_import_job(
-        job_id,
-        stage="done",
-        active=False,
-        current_file="",
-        stats=stats,
-    )
+
+@app.post("/api/spotify/upload/finalize")
+def spotify_upload_finalize():
+    profile, data = _upload_request()
+    job = _owned_import(profile, data.get("job_id"))
+    if job["progress"]["stage"] == "uploading":
+        _check_grant(job)
+        try:
+            staging.verify(job, data.get("etags"))
+        except staging.InvalidUpload as exc:
+            jobs.fail(job, str(exc))
+            staging.cleanup(job)
+            raise
+        jobs.update(job, stage="queued")
+        _submit(job)
+    elif job["progress"]["stage"] in ("cancelled", "error"):
+        abort(409, description=job["progress"]["error"])
+    return jsonify(ok=True, job_id=job["id"], files_queued=job["progress"]["files_total"]), 202
+
+
+@app.post("/api/spotify/upload/cancel")
+def spotify_upload_cancel():
+    profile, data = _upload_request()
+    job = _owned_import(profile, data.get("job_id"))
+    if job["progress"]["active"]:
+        jobs.fail(job, "Upload cancelled.", stage="cancelled")
+    staging.cleanup(job)
+    return jsonify(ok=True, stage=job["progress"]["stage"])
 
 
 @app.route("/api/spotify/import-progress")
@@ -1703,14 +1377,8 @@ def spotify_import_progress():
     job_id = (request.args.get("job_id") or "").strip()
     if not job_id:
         return jsonify({"ok": False, "error": "job_id is required"}), 400
-    payload = get_spotify_import_job(job_id)
-    if payload is None:
-        return jsonify({"ok": False, "error": "Unknown or expired job_id"}), 404
-    # Only the owning user can see their own job.
-    if payload.get("profile_id") and payload["profile_id"] != profile_id:
-        return jsonify({"ok": False, "error": "Job belongs to a different user."}), 403
-    payload["ok"] = True
-    return jsonify(payload)
+    job = _owned_import(profile_id, job_id)
+    return jsonify(ok=True, job_id=job_id, profile_id=profile_id, **job["progress"])
 
 
 @app.route("/api/spotify/status")
@@ -1783,15 +1451,26 @@ def spotify_sync():
     })
 
 
+def _purge_jobs(subject):
+    for job in db.subject_jobs(subject):
+        if job["kind"] == "imports":
+            staging.cleanup(job)
+        db.write_job(job, delete=True)
+
+
 @app.route("/api/spotify/data", methods=["DELETE"])
 def spotify_clear_data():
     profile_id = _require_spotify_session()
     delete_profile = (request.args.get("delete_profile") or "").lower() in ("1", "true", "yes")
-    deleted = db.clear_spotify_data(profile_id)
-    if delete_profile:
-        db.delete_spotify_profile(profile_id)
-        with SPOTIFY_ACCESS_TOKENS_LOCK:
-            SPOTIFY_ACCESS_TOKENS.pop(profile_id, None)
+    subject = jobs.subject("imports", profile_id)
+    with jobs.write_guard(subject):
+        _purge_jobs(subject)
+        deleted = db.clear_spotify_data(profile_id)
+        db.clear_lastfm_data(db.spotify_history_username(profile_id))
+        if delete_profile:
+            db.delete_spotify_profile(profile_id)
+            with SPOTIFY_ACCESS_TOKENS_LOCK:
+                SPOTIFY_ACCESS_TOKENS.pop(profile_id, None)
     return jsonify({"ok": True, "deleted": deleted, "profile_deleted": delete_profile})
 
 
@@ -1890,8 +1569,12 @@ def ready():
 
     try:
         db.init_db()
+        if not jobs.local():
+            for kind in ("imports", "lookups"):
+                jobs.queue(kind).get_queue_properties()
+            staging.service().get_container_client(staging.CONTAINER).get_container_properties()
     except Exception:
-        app.logger.exception("database readiness check failed")
+        app.logger.error("database readiness check failed")
         return jsonify({
             "ok": False,
             "providers": providers,
@@ -1952,7 +1635,10 @@ def clear_user_data():
     if not username:
         return jsonify({"ok": False, "error": "username is required"}), 400
 
-    deleted = db.clear_lastfm_data(username)
+    subject = jobs.subject("lookups", username)
+    with jobs.write_guard(subject):
+        _purge_jobs(subject)
+        deleted = db.clear_lastfm_data(username)
 
     normalized_username = normalize_lastfm_text(username)
     with LISTENING_HISTORY_CACHE_LOCK:
@@ -1980,9 +1666,7 @@ def user_top_tracks():
       2. Otherwise falls back to Last.fm ``user.getTopTracks``.
     """
     username = request.args.get("username", "").strip()
-    profile_id = request.args.get("profile_id", "").strip()
-    if not profile_id:
-        profile_id = _current_spotify_user() or ""
+    profile_id = _requested_profile()
     period = request.args.get("period", "1month")  # overall, 7day, 1month, 3month, 6month, 12month
 
     if profile_id:
@@ -2000,7 +1684,7 @@ def user_top_tracks():
             ]
             return jsonify(results)
         except Exception:
-            app.logger.exception("spotify top-tracks failed for profile_id=%s", profile_id)
+            app.logger.error("spotify top-tracks failed")
             return jsonify([])
 
     if not username:
@@ -2044,9 +1728,7 @@ def user_recent_tracks():
     rows are more up-to-date than the imported export window).
     """
     username = request.args.get("username", "").strip()
-    profile_id = request.args.get("profile_id", "").strip()
-    if not profile_id:
-        profile_id = _current_spotify_user() or ""
+    profile_id = _requested_profile()
 
     if profile_id:
         try:
@@ -2069,7 +1751,7 @@ def user_recent_tracks():
                 })
             return jsonify(results)
         except Exception:
-            app.logger.exception("spotify recent-tracks failed for profile_id=%s", profile_id)
+            app.logger.error("spotify recent-tracks failed")
             return jsonify([])
 
     if not username:
@@ -2114,9 +1796,7 @@ def on_this_day():
     falls back to ``user.getRecentTracks`` on Last.fm with a date filter.
     """
     username = request.args.get("username", "").strip()
-    profile_id = request.args.get("profile_id", "").strip()
-    if not profile_id:
-        profile_id = _current_spotify_user() or ""
+    profile_id = _requested_profile()
 
     now = datetime.now(timezone.utc)
 
@@ -2134,7 +1814,7 @@ def on_this_day():
                     profile_id, int(day_start.timestamp()), int(day_end.timestamp())
                 )
             except Exception:
-                app.logger.exception("spotify on-this-day failed")
+                app.logger.error("spotify on-this-day failed")
                 continue
             if not plays:
                 continue
@@ -2272,48 +1952,16 @@ def lookup_progress():
     if not lookup_id:
         return jsonify({"error": "lookup_id is required"}), 400
 
-    payload = get_lookup_progress_payload(lookup_id)
-    if not payload:
+    job = jobs.get(lookup_id, "lookups")
+    owner = request.cookies.get("lookup_owner", "")
+    if not job or not owner or job["owner"] != jobs.digest(owner):
         return jsonify({"found": False}), 200
 
-    return jsonify({"found": True, **payload})
-
-
-def _run_first_listen_lookup(
-    username: str, track: str, artist: str, lookup_id: str, flask_app,
-    hint_timestamp: str | None = None,
-) -> None:
-    """Background worker for the first-listen lookup.
-
-    Runs all the slow Last.fm page scanning and stores the final result in
-    LOOKUP_PROGRESS so the client can retrieve it via ``/api/lookup-progress``.
-    """
-    started_at = time.perf_counter()
-
-    def elapsed_ms() -> int:
-        return int((time.perf_counter() - started_at) * 1000)
-
-    with flask_app.app_context():
-        try:
-            _do_first_listen_lookup(username, track, artist, lookup_id, elapsed_ms, hint_timestamp=hint_timestamp)
-        except Exception:
-            flask_app.logger.exception(
-                "background lookup failed %s", lookup_context(username, artist, track)
-            )
-            finish_lookup_progress(
-                lookup_id,
-                stage="lookup-finished",
-                status="Lookup failed",
-                detail="An unexpected error occurred during the lookup.",
-                result={
-                    "error": "Internal lookup error",
-                    "elapsed_ms": elapsed_ms(),
-                },
-            )
+    return jsonify(found=True, lookup_id=lookup_id, **job["progress"])
 
 
 def _do_first_listen_lookup(
-    username: str, track: str, artist: str, lookup_id: str, elapsed_ms,
+    username: str, track: str, artist: str, job: dict, elapsed_ms,
     hint_timestamp: str | None = None,
 ) -> None:
     # Step 1: Check total play count via track.getInfo (fast, single call)
@@ -2323,7 +1971,7 @@ def _do_first_listen_lookup(
         )
     except Exception:
         finish_lookup_progress(
-            lookup_id,
+            job,
             username=username,
             artist=artist,
             track=track,
@@ -2338,13 +1986,8 @@ def _do_first_listen_lookup(
     history_summary = None
     userplaycount = track_info.get("userplaycount")
     total = int(userplaycount or 0)
-    app.logger.info(
-        "track metadata loaded %s userplaycount=%s",
-        lookup_context(username, artist, track),
-        userplaycount,
-    )
     update_lookup_progress(
-        lookup_id,
+        job,
         username=username,
         artist=artist,
         track=track,
@@ -2357,22 +2000,16 @@ def _do_first_listen_lookup(
 
     if userplaycount in (None, ""):
         try:
-            history_summary = recent_tracks_history_summary(username, track, artist, lookup_id)
+            history_summary = recent_tracks_history_summary(username, track, artist, job)
         except requests.RequestException:
             history_summary = None
 
         if history_summary:
             total = history_summary["total_scrobbles"]
-            app.logger.info(
-                "derived playcount from recent-track summary %s total_scrobbles=%s",
-                lookup_context(username, artist, track),
-                total,
-            )
 
     if total == 0:
-        app.logger.info("lookup found no scrobbles %s", lookup_context(username, artist, track))
         finish_lookup_progress(
-            lookup_id,
+            job,
             username=username,
             artist=artist,
             track=track,
@@ -2421,42 +2058,29 @@ def _do_first_listen_lookup(
             hint_dt = datetime.fromtimestamp(hint_ts_int, tz=timezone.utc)
             exact_date = hint_dt.strftime("%d %b %Y, %H:%M")
             exact_ts = str(hint_ts_int)
-            app.logger.info(
-                "using hint_timestamp fast path %s hint_ts=%s",
-                lookup_context(username, canonical_artist, canonical_track),
-                hint_timestamp,
-            )
         except (ValueError, OSError):
-            app.logger.warning(
-                "ignoring invalid hint_timestamp %s hint=%r",
-                lookup_context(username, canonical_artist, canonical_track),
-                hint_timestamp,
-            )
+            app.logger.error("ignoring invalid hint_timestamp")
 
     if not exact_date:
         # Save the confirmed lookup metadata before the slower date-resolution
         # fallbacks so the search still appears in history if the request takes
         # a long time or is interrupted.
-        app.logger.info(
-            "saving partial lookup before slow date resolution %s total_scrobbles=%s",
-            lookup_context(username, canonical_artist, canonical_track),
-            total,
-        )
-        db.save_result(
-            username,
-            canonical_track,
-            canonical_artist,
-            album_name,
-            "",
-            "",
-            total,
-            image_url,
-        )
+        with jobs.write_guard(job['subject'], job):
+            db.save_result(
+                username,
+                canonical_track,
+                canonical_artist,
+                album_name,
+                "",
+                "",
+                total,
+                image_url,
+            )
 
     if not exact_date:
         try:
             exact_date = public_library_first_listen_date(
-                username, canonical_artist, canonical_track, total, lookup_id
+                username, canonical_artist, canonical_track, total, job
             )
             if exact_date:
                 exact_ts = lastfm_library_date_to_timestamp(exact_date)
@@ -2465,7 +2089,7 @@ def _do_first_listen_lookup(
                 "The public Last.fm track page could not be fetched, so the exact first-listen timestamp could not be determined."
             )
             update_lookup_progress(
-                lookup_id,
+                job,
                 stage="public-track-page-error",
                 status="Public track page failed",
                 detail="The public track page request failed, so the app is switching to recent-track scanning.",
@@ -2475,7 +2099,7 @@ def _do_first_listen_lookup(
                 "The public Last.fm track page exposed a date, but it could not be converted into a timestamp."
             )
             update_lookup_progress(
-                lookup_id,
+                job,
                 stage="public-track-page-error",
                 status="Public track page parsing failed",
                 detail="The public page exposed a date, but the timestamp could not be parsed cleanly.",
@@ -2483,19 +2107,15 @@ def _do_first_listen_lookup(
 
     if not exact_date:
         try:
-            app.logger.info(
-                "falling back to recent-track scan %s",
-                lookup_context(username, canonical_artist, canonical_track),
-            )
             exact_date, exact_ts = recent_tracks_first_listen(
-                username, canonical_track, canonical_artist, lookup_id
+                username, canonical_track, canonical_artist, job
             )
         except requests.RequestException:
             date_unavailable_reason = (
                 "The accessible Last.fm listening history could not be fetched, so the exact first-listen timestamp could not be determined."
             )
             update_lookup_progress(
-                lookup_id,
+                job,
                 stage="recent-track-fallback-error",
                 status="Older page scan failed",
                 detail="The recent-track scan failed while walking backward through the listening history.",
@@ -2509,16 +2129,17 @@ def _do_first_listen_lookup(
     date_unavailable = not bool(exact_date)
 
     # Persist the result so future queries are served from the local cache
-    db.save_result(
-        username,
-        canonical_track,
-        canonical_artist,
-        album_name,
-        exact_date or "",
-        exact_ts or "",
-        total,
-        image_url,
-    )
+    with jobs.write_guard(job['subject'], job):
+        db.save_result(
+            username,
+            canonical_track,
+            canonical_artist,
+            album_name,
+            exact_date or "",
+            exact_ts or "",
+            total,
+            image_url,
+        )
 
     # Only *update* the artist first listen if an entry already exists and
     # this track's date is earlier.  Never *create* a new entry here — that
@@ -2534,37 +2155,21 @@ def _do_first_listen_lookup(
                 and artist_cached.get("first_listen_timestamp")
                 and int(exact_ts) < int(artist_cached["first_listen_timestamp"])
             ):
-                app.logger.info(
-                    "updating artist first-listen (earlier date found) %s track=%s old_date=%s new_date=%s",
-                    lookup_context(username, canonical_artist, canonical_track),
-                    canonical_track,
-                    artist_cached.get("first_listen_date"),
-                    exact_date,
-                )
-                db.save_artist_first_listen(
-                    username=username,
-                    artist=canonical_artist,
-                    first_listen_track=canonical_track,
-                    first_listen_date=exact_date,
-                    first_listen_timestamp=exact_ts,
-                )
+                with jobs.write_guard(job['subject'], job):
+                    db.save_artist_first_listen(
+                        username=username,
+                        artist=canonical_artist,
+                        first_listen_track=canonical_track,
+                        first_listen_date=exact_date,
+                        first_listen_timestamp=exact_ts,
+                    )
         except Exception:
             # Don't fail the main lookup if artist first listen update fails
-            app.logger.exception(
-                "failed to update artist first-listen %s",
-                lookup_context(username, canonical_artist, canonical_track),
-            )
+            app.logger.error("failed to update artist first-listen")
 
-    app.logger.info(
-        "lookup finished %s date_found=%s cached=%s elapsed_ms=%s",
-        lookup_context(username, canonical_artist, canonical_track),
-        bool(exact_date),
-        False,
-        elapsed_ms(),
-    )
-    current_progress = get_lookup_progress_payload(lookup_id) or {}
+    current_progress = job["progress"]
     finish_lookup_progress(
-        lookup_id,
+        job,
         username=username,
         artist=canonical_artist,
         track=canonical_track,
@@ -2598,61 +2203,38 @@ def _do_first_listen_lookup(
 def first_listen():
     """Find the very first scrobble of a track for the given user.
 
-    The lookup is executed in a background thread; the endpoint returns
-    immediately with HTTP 202.  The client polls ``/api/lookup-progress``
-    to get progress updates and the final result.
+    A cache miss returns HTTP 202. Poll ``/api/lookup-progress`` with
+    the server-issued lookup id and the same browser cookie.
     """
     started_at = time.perf_counter()
 
     def elapsed_ms() -> int:
         return int((time.perf_counter() - started_at) * 1000)
 
-    lookup_id = request.args.get("lookup_id", "").strip() or None
     track = request.args.get("track", "").strip()
     artist = request.args.get("artist", "").strip()
     username = request.args.get("username", "").strip()
-    profile_id = request.args.get("profile_id", "").strip()
+    profile_id = _requested_profile()
     hint_timestamp = request.args.get("hint_timestamp", "").strip() or None
-    # If the caller is logged in via Spotify OAuth, default profile_id to their
-    # session identity so the Spotify-first branch fires without needing the
-    # client to pass profile_id explicitly.
-    if not profile_id:
-        profile_id = _current_spotify_user() or ""
 
     if not track or not artist:
-        finish_lookup_progress(
-            lookup_id,
-            stage="request-invalid",
-            status="Lookup failed",
-            detail="The lookup request is missing the required track or artist.",
-        )
         return jsonify({
             "error": "track and artist are required",
             "elapsed_ms": elapsed_ms(),
         }), 400
 
     if not username and not profile_id:
-        finish_lookup_progress(
-            lookup_id,
-            stage="request-invalid",
-            status="Lookup failed",
-            detail="Either a Last.fm username or a Spotify profile_id is required.",
-        )
         return jsonify({
             "error": "username or profile_id is required",
             "elapsed_ms": elapsed_ms(),
         }), 400
 
-    if not lookup_id:
-        lookup_id = f"server-{int(time.time() * 1000)}"
 
     # Spotify-first resolution: if the user is logged in via OAuth and the
     # play exists in their imported history, use it as a hint for the Last.fm
     # lookup when a username is also available.  When there is no username we
     # return the Spotify result directly.
-    spotify_user = _current_spotify_user()
-    if spotify_user:
-        profile_id = spotify_user
+    if profile_id:
         spotify_payload = _spotify_first_listen_payload(profile_id, track, artist)
         if spotify_payload:
             if not username:
@@ -2672,22 +2254,7 @@ def first_listen():
                         spotify_payload.get("image", "") or "",
                     )
                 except Exception:
-                    app.logger.exception(
-                        "failed to persist spotify-only first-listen %s",
-                        lookup_context(profile_id, spotify_payload["artist"], spotify_payload["track"]),
-                    )
-                finish_lookup_progress(
-                    lookup_id,
-                    profile_id=profile_id,
-                    artist=spotify_payload["artist"],
-                    track=spotify_payload["track"],
-                    stage="spotify-hit",
-                    status="Found in your Spotify history",
-                    detail="Returned the earliest play from your imported Spotify Extended Streaming History.",
-                    pages_checked=1,
-                    pages_total=1,
-                    result=spotify_payload,
-                )
+                    app.logger.error("failed to persist spotify-only first-listen")
                 return jsonify(spotify_payload)
             # A Last.fm username is present — use the Spotify timestamp as a
             # hint so the background lookup can skip expensive page scanning
@@ -2707,29 +2274,12 @@ def first_listen():
             "source": "spotify",
             "elapsed_ms": elapsed_ms(),
         }
-        finish_lookup_progress(
-            lookup_id,
-            profile_id=profile_id,
-            artist=artist,
-            track=track,
-            stage="lookup-finished",
-            status="No matching play",
-            detail="The track was not found in the imported Spotify history.",
-            pages_checked=1,
-            pages_total=1,
-            result=not_found,
-        )
         return jsonify(not_found)
 
     # Return cached result immediately if available (first-listen date never changes)
     # Skip cache entries that have no date — those are transient failures worth retrying.
     cached = db.get_cached(username, track, artist)
     if cached and cached.get("first_listen_date"):
-        app.logger.info(
-            "lookup served from cache %s elapsed_ms=%s",
-            lookup_context(username, artist, track),
-            elapsed_ms(),
-        )
         cached_timestamp = cached["first_listen_timestamp"] or ""
         cached_date = cached["first_listen_date"] or ""
         date_unavailable = not bool(cached_date)
@@ -2756,13 +2306,6 @@ def first_listen():
                     and artist_cached.get("first_listen_timestamp")
                     and int(cached_timestamp) < int(artist_cached["first_listen_timestamp"])
                 ):
-                    app.logger.info(
-                        "updating artist first-listen (earlier date found) %s track=%s old_date=%s new_date=%s",
-                        lookup_context(username, cached_artist, cached["track"]),
-                        cached["track"],
-                        artist_cached.get("first_listen_date"),
-                        cached_date,
-                    )
                     db.save_artist_first_listen(
                         username=username,
                         artist=cached_artist,
@@ -2772,40 +2315,8 @@ def first_listen():
                     )
             except Exception:
                 # Don't fail the main lookup if artist first listen update fails
-                app.logger.exception(
-                    "failed to update artist first-listen %s",
-                    lookup_context(username, cached_artist, cached["track"]),
-                )
+                app.logger.error("failed to update artist first-listen")
 
-        finish_lookup_progress(
-            lookup_id,
-            username=username,
-            artist=cached_artist,
-            track=cached["track"],
-            stage="cache-hit",
-            status="Loaded from cache",
-            detail="This lookup was already cached locally, so no page scan was needed.",
-            pages_checked=1,
-            pages_total=1,
-            result={
-                "found": True,
-                "track": cached["track"],
-                "artist": cached_artist,
-                "album": cached["album"] or "",
-                "date": cached_date,
-                "timestamp": cached_timestamp,
-                "total_scrobbles": cached["total_scrobbles"],
-                "image": cached["image"] or "",
-                "date_unavailable": date_unavailable,
-                "date_unavailable_reason": (
-                    "Last.fm reports a play for this track, but the public data exposed to the app does not include an exact first-listen timestamp."
-                    if date_unavailable
-                    else ""
-                ),
-                "cached": True,
-                "elapsed_ms": elapsed_ms(),
-            },
-        )
         return jsonify(
             {
                 "found": True,
@@ -2827,28 +2338,22 @@ def first_listen():
             }
         )
 
-    # Start the lookup in a background thread
-    app.logger.info("lookup request accepted (async) %s", lookup_context(username, artist, track))
-    update_lookup_progress(
-        lookup_id,
-        username=username,
-        artist=artist,
-        track=track,
-        stage="request-started",
-        status="Checking Last.fm track metadata",
-        detail="Starting lookup and checking basic track metadata.",
-        pages_checked=None,
-        pages_total=None,
-    )
-    thread = Thread(
-        target=_run_first_listen_lookup,
-        args=(username, track, artist, lookup_id, app),
-        kwargs={"hint_timestamp": hint_timestamp},
-        daemon=True,
-    )
-    thread.start()
 
-    return jsonify({"accepted": True, "lookup_id": lookup_id}), 202
+    owner = request.cookies.get("lookup_owner") or secrets.token_urlsafe(32)
+    job = jobs.create(
+        "lookups", jobs.digest(owner), username,
+        {"username": username, "track": track, "artist": artist, "hint_timestamp": hint_timestamp},
+        stage="request-started", status="Checking Last.fm track metadata",
+        detail="Starting lookup and checking basic track metadata.",
+        username=username, artist=artist, track=track, pages_checked=None, pages_total=None,
+        progress_percent=None,
+    )
+    _submit(job)
+    response = jsonify(accepted=True, lookup_id=job["id"])
+    response.set_cookie("lookup_owner", owner, httponly=True, samesite="Lax",
+                        secure=request.is_secure or db.production())
+    response.cache_control.no_store = True
+    return response, 202
 
 
 @app.route("/api/artist-image")
@@ -2897,9 +2402,9 @@ def history():
     the same ``searches`` table without colliding with Last.fm usernames.
     """
     username = request.args.get("username", "").strip()
-    profile_id = request.args.get("profile_id", "").strip()
-    if not profile_id:
-        profile_id = _current_spotify_user() or ""
+    profile_id = _requested_profile()
+    if normalize_lastfm_text(username).startswith(db.SPOTIFY_HISTORY_USERNAME_PREFIX):
+        abort(403, description="Use your Spotify session to access Spotify history.")
 
     combined: list[dict] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -2930,12 +2435,12 @@ def history():
         try:
             _emit(db.get_history(db.spotify_history_username(profile_id)), "spotify")
         except Exception:
-            app.logger.exception("spotify history lookup failed")
+            app.logger.error("spotify history lookup failed")
     if username:
         try:
             _emit(db.get_history(username), "lastfm")
         except Exception:
-            app.logger.exception("lastfm history lookup failed")
+            app.logger.error("lastfm history lookup failed")
 
     # Sort by queried_at desc to interleave correctly when both sources
     # return rows.
@@ -2956,9 +2461,7 @@ def artist_first_listen():
     """
     username = request.args.get("username", "").strip()
     artist = request.args.get("artist", "").strip()
-    profile_id = request.args.get("profile_id", "").strip()
-    if not profile_id:
-        profile_id = _current_spotify_user() or ""
+    profile_id = _requested_profile()
 
     if not artist:
         return jsonify({"error": "artist is required"}), 400
@@ -2966,9 +2469,7 @@ def artist_first_listen():
         return jsonify({"error": "username or profile_id is required"}), 400
 
     # Spotify-first
-    spotify_user = _current_spotify_user()
-    if spotify_user:
-        profile_id = spotify_user
+    if profile_id:
         row = db.get_spotify_artist_first_listen(profile_id, artist)
         if row:
             ts = int(row.get("played_at_unix") or 0)
@@ -3072,9 +2573,7 @@ def listening_history():
     username = request.args.get("username", "").strip()
     track = request.args.get("track", "").strip()
     artist = request.args.get("artist", "").strip()
-    profile_id = request.args.get("profile_id", "").strip()
-    if not profile_id:
-        profile_id = _current_spotify_user() or ""
+    profile_id = _requested_profile()
     months_param = request.args.get("months", "12").strip()
 
     if not track or not artist:
@@ -3092,19 +2591,11 @@ def listening_history():
 
     # Spotify-first: when a Spotify profile is available, use its plays.
     if profile_id:
-        cache_key = _listening_history_cache_key(
-            f"spotify:{profile_id}", track, artist, max_months,
-        )
-        with LISTENING_HISTORY_CACHE_LOCK:
-            cached = LISTENING_HISTORY_CACHE.get(cache_key)
-            if cached and time.time() - cached["ts"] < LISTENING_HISTORY_CACHE_TTL_SECONDS:
-                return jsonify(cached["data"])
-
         cutoff_dt = datetime.strptime(expected_months[0], "%Y-%m").replace(tzinfo=timezone.utc)
         try:
             timestamps = db.get_spotify_track_play_timestamps(profile_id, track, artist)
         except Exception:
-            app.logger.exception("spotify listening history failed")
+            app.logger.error("spotify listening history failed")
             timestamps = []
 
         month_plays: dict[str, int] = {mk: 0 for mk in expected_months}
@@ -3124,8 +2615,6 @@ def listening_history():
                 "label": dt.strftime("%b %Y"),
                 "plays": month_plays.get(month_key, 0),
             })
-        with LISTENING_HISTORY_CACHE_LOCK:
-            LISTENING_HISTORY_CACHE[cache_key] = {"data": result, "ts": time.time()}
         return jsonify(result)
 
     if not _lastfm_configured():

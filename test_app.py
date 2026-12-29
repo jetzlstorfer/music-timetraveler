@@ -4,13 +4,18 @@ import json
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote, urlsplit
 
+import azure.functions as func
 import pytest
 
 import app as app_module
 import database
+import function_app
+import jobs
+import staging
 from app import app
 
 
@@ -37,13 +42,14 @@ def _await_first_listen(client, query_string, timeout=10):
 
 
 @pytest.fixture(autouse=True)
-def isolated_db(tmp_path):
+def isolated_db(tmp_path, monkeypatch):
     """Point the database module at a fresh temp file for every test."""
     db_file = str(tmp_path / "test.db")
+    for key in ("COSMOS_CONNECTION_STRING", "COSMOS_ENDPOINT", "COSMOS_KEY", "REQUIRE_COSMOS",
+                "WEBSITE_INSTANCE_ID", "AzureWebJobsStorage", "AzureWebJobsStorage__accountName"):
+        monkeypatch.delenv(key, raising=False)
     with patch.object(database, "DB_PATH", db_file):
         database.init_db()
-        with app_module.LOOKUP_PROGRESS_LOCK:
-            app_module.LOOKUP_PROGRESS.clear()
         with app_module.LISTENING_HISTORY_CACHE_LOCK:
             app_module.LISTENING_HISTORY_CACHE.clear()
         yield db_file
@@ -227,6 +233,36 @@ class TestReadiness:
         assert "Database is not ready" in data["error"]
 
 
+class TestFunctions:
+    def test_wsgi_routes_cookie_and_queue_trigger(self):
+        def request(path, cookie=""):
+            return function_app.web(func.HttpRequest(
+                "GET", "https://example.test" + path, headers={"Cookie": cookie}, body=b"",
+            ))
+
+        for path in ("/", "/settings", "/static/favicon.svg", "/api/status", "/api/ready"):
+            assert request(path).status_code == 200
+        with patch.object(jobs, "local", return_value=False), patch.object(jobs, "queue") as queue:
+            response = request("/api/first-listen?username=test&track=A%20B&artist=C")
+        assert response.status_code == 202
+        key = json.loads(response.get_body())["lookup_id"]
+        assert queue.return_value.send_message.call_args.args == (key,)
+        cookie = response.headers["Set-Cookie"]
+        assert "Secure" in cookie and "HttpOnly" in cookie and "SameSite=Lax" in cookie
+        with patch.object(app_module, "lastfm_get", return_value=_track_info_response(0)):
+            function_app.lookup_worker(func.QueueMessage(body=key.encode()))
+        poll = request(f"/api/lookup-progress?lookup_id={key}", cookie.split(";")[0])
+        assert json.loads(poll.get_body())["result"]["track"] == "A B"
+
+    def test_azure_does_not_fall_back_to_sqlite(self, monkeypatch):
+        monkeypatch.setenv("REQUIRE_COSMOS", "1")
+        response = function_app.web(func.HttpRequest("GET", "https://example.test/api/ready", body=b""))
+        assert response.status_code == 503
+        assert not json.loads(response.get_body())["ok"]
+        with pytest.raises(RuntimeError, match="Cosmos"):
+            database.get_history("test")
+
+
 class TestPages:
     def test_index_page_is_served(self, client):
         resp = client.get("/")
@@ -330,13 +366,42 @@ class TestSearch:
 # ---------------------------------------------------------------------------
 
 class TestLookupProgress:
+    def test_owner_only_polling_duplicate_delivery_and_expiry(self, client):
+        with patch.object(jobs, "enqueue"):
+            response = client.get("/api/first-listen?username=test&track=T&artist=A&lookup_id=chosen")
+        key = response.json["lookup_id"]
+        assert response.status_code == 202 and key != "chosen"
+        url = f"/api/lookup-progress?lookup_id={key}"
+        assert client.get(url).json["active"]
+        assert app.test_client().get(url).json == {"found": False}
+        with patch.object(app_module, "lastfm_get", return_value=_track_info_response(0)) as get:
+            app_module.run_job(key, "lookups")
+            app_module.run_job(key, "lookups")
+            get.assert_called_once()
+        assert client.get(url).json["result"]["found"] is False
+        with patch("time.time", return_value=time.time() + 301):
+            assert client.get(url).json == {"found": False}
+
+    def test_clear_fences_queued_lookup(self, client):
+        with patch.object(jobs, "enqueue"):
+            response = client.get("/api/first-listen?username=test&track=T&artist=A")
+        key = response.json["lookup_id"]
+        assert client.delete("/api/user/data?username=TEST").status_code == 200
+        with patch.object(app_module, "lastfm_get") as get:
+            app_module.run_job(key, "lookups")
+            get.assert_not_called()
+
     def test_lookup_progress_requires_lookup_id(self, client):
         resp = client.get("/api/lookup-progress")
         assert resp.status_code == 400
 
     def test_lookup_progress_returns_page_percentage(self, client):
+        with patch.object(jobs, "enqueue"):
+            response = client.get("/api/first-listen?username=testuser&track=Bologna&artist=Wanda")
+        assert response.status_code == 202
+        key = response.json["lookup_id"]
         app_module.update_lookup_progress(
-            "lookup-123",
+            jobs.get(key, "lookups"),
             username="testuser",
             artist="Wanda",
             track="Bologna",
@@ -347,7 +412,7 @@ class TestLookupProgress:
             pages_total=48,
         )
 
-        resp = client.get("/api/lookup-progress?lookup_id=lookup-123")
+        resp = client.get(f"/api/lookup-progress?lookup_id={key}")
         data = resp.get_json()
 
         assert resp.status_code == 200
@@ -447,8 +512,7 @@ class TestFirstListen:
         mock_public_date.return_value = None
         mock_recent_first_listen.side_effect = RuntimeError("scan aborted")
 
-        # The async lookup catches the RuntimeError in the background thread,
-        # so we just wait for the lookup to finish (with an error result).
+        # The worker preserves the partial result even on terminal failure.
         data, status = _await_first_listen(
             client, "track=Bologna&artist=Wanda&username=testuser"
         )
@@ -1282,8 +1346,6 @@ def spotify_oauth_env(monkeypatch):
     monkeypatch.setattr(app_module, "SPOTIFY_REDIRECT_URI", "http://localhost/api/spotify/callback")
     monkeypatch.setattr(app_module, "SPOTIFY_TOKEN_ENCRYPTION_KEY", _TEST_FERNET_KEY)
     # Reset in-memory caches between tests.
-    with app_module.SPOTIFY_OAUTH_PENDING_LOCK:
-        app_module.SPOTIFY_OAUTH_PENDING.clear()
     with app_module.SPOTIFY_ACCESS_TOKENS_LOCK:
         app_module.SPOTIFY_ACCESS_TOKENS.clear()
     yield
@@ -1343,13 +1405,22 @@ def _spotify_entry(ts, track="Spot Track", artist="Spot Artist", album="Spot Alb
 
 
 def _spotify_upload(client, entries, *, filename="Streaming_History_Audio_2010.json"):
-    buf = _io.BytesIO(json.dumps(entries).encode("utf-8"))
-    post_resp = client.post(
-        "/api/spotify/upload",
-        data={"files": (buf, filename)},
-        content_type="multipart/form-data",
-    )
+    post_resp = _stage_upload(client, [(filename, json.dumps(entries).encode())])
     return _await_spotify_import(client, post_resp)
+
+
+def _stage_upload(client, files):
+    response = client.post("/api/spotify/upload/init", json={
+        "files": [{"name": name, "size": len(body)} for name, body in files]
+    })
+    assert response.status_code == 200, response.json
+    etags = []
+    for grant, (_, body) in zip(response.json["uploads"], files, strict=True):
+        uploaded = client.put(grant["url"], data=body, content_type="application/octet-stream")
+        assert uploaded.status_code == 201
+        etags.append(uploaded.headers["ETag"])
+    return client.post("/api/spotify/upload/finalize",
+                       json={"job_id": response.json["job_id"], "etags": etags})
 
 
 def _await_spotify_import(client, post_resp, *, timeout=10.0):
@@ -1399,6 +1470,33 @@ def _await_spotify_import(client, post_resp, *, timeout=10.0):
 
 
 class TestSpotifyOAuth:
+    def test_concurrent_state_consumption_and_expiry(self, client, spotify_oauth_env):
+        login = client.get("/api/spotify/login?next=/settings")
+        state = parse_qs(urlsplit(login.location).query)["state"][0]
+        with ThreadPoolExecutor(2) as executor:
+            results = list(executor.map(jobs.consume_state, [state, state]))
+        assert [item["next_path"] for item in results if item] == ["/settings"]
+        login = client.get("/api/spotify/login")
+        state = parse_qs(urlsplit(login.location).query)["state"][0]
+        with patch("time.time", return_value=time.time() + 601):
+            assert client.get(f"/api/spotify/callback?code=x&state={state}").status_code == 400
+
+    def test_refresh_after_cold_start_and_logout_on_another_instance(self, client, spotify_oauth_env):
+        _login_spotify(client, "cold")
+        sid = client.get_cookie("spotify_session").value
+        app_module.SPOTIFY_ACCESS_TOKENS.clear()
+        with patch.object(app_module, "_spotify_request_token", return_value={
+            "access_token": "new", "refresh_token": "rotated"
+        }) as token:
+            assert app_module._get_valid_access_token("cold") == "new"
+            assert token.call_args.args[0]["refresh_token"] == "refresh-cold"
+        encrypted = database.get_spotify_profile("cold")["refresh_token_encrypted"]
+        assert app_module._decrypt_refresh_token(encrypted) == "rotated"
+        other = app.test_client()
+        other.set_cookie("spotify_session", sid)
+        assert other.post("/api/spotify/logout").status_code == 200
+        assert client.post("/api/spotify/sync").status_code == 401
+
     def test_login_redirects_to_authorize_url(self, client, spotify_oauth_env):
         resp = client.get("/api/spotify/login")
         assert resp.status_code == 302
@@ -1455,6 +1553,112 @@ class TestSpotifyOAuth:
 
 
 class TestSpotifyUpload:
+    def test_multifile_restart_between_write_and_checkpoint(self, client, spotify_oauth_env):
+        _login_spotify(client, "restart")
+        entry = _spotify_entry("2010-01-01T00:00:00Z", ms_played=30000)
+        with patch.object(jobs, "enqueue"):
+            response = _stage_upload(client, [
+                ("first.json", json.dumps([entry, dict(entry, ms_played=29999)]).encode()),
+                ("second.json", json.dumps([entry, dict(entry, ts="2011-01-01T00:00:00Z")]).encode()),
+            ])
+        assert response.status_code == 202 and response.json["files_queued"] == 2
+        key = response.json["job_id"]
+        url = f"/api/spotify/import-progress?job_id={key}"
+        assert client.get(url).json["stage"] == "queued"
+        save = database.save_spotify_plays
+
+        def interrupted(*args, **kwargs):
+            save(*args, **kwargs)
+            raise SystemExit
+
+        with patch.object(database, "save_spotify_plays", side_effect=interrupted), pytest.raises(SystemExit):
+            app_module.run_job(key, "imports")
+        assert database.get_spotify_stats("restart")["total_plays"] == 1
+        with patch("time.time", return_value=time.time() + jobs.LEASE + 1):
+            app_module.run_job(key, "imports")
+            app_module.run_job(key, "imports")
+            result = client.get(url).json
+        assert result["stage"] == "done" and result["files_done"] == 2
+        assert result["imported"] == result["stats"]["total_plays"] == 2
+        assert result["filtered"] == 1
+        assert not list(staging._directory().iterdir())
+
+    def test_cancel_isolation_and_deletion(self, client, spotify_oauth_env):
+        _login_spotify(client, "owner")
+        other = app.test_client()
+        _login_spotify(other, "other")
+        with patch.object(jobs, "enqueue"):
+            response = _stage_upload(client, [("a.json", b"[]")])
+        key = response.json["job_id"]
+        url = f"/api/spotify/import-progress?job_id={key}"
+        assert other.get(url).status_code == 403
+        for action in ("finalize", "cancel"):
+            assert other.post(f"/api/spotify/upload/{action}", json={"job_id": key}).status_code == 403
+        assert client.post("/api/spotify/upload/cancel", json={"job_id": key}).status_code == 200
+        app_module.run_job(key, "imports")
+        assert client.get(url).json["stage"] == "cancelled"
+        with patch.object(jobs, "enqueue"):
+            key = _stage_upload(client, [("b.json", b"[]")]).json["job_id"]
+        assert client.delete("/api/spotify/data?delete_profile=1").status_code == 200
+        assert not client.get("/api/spotify/status").json["logged_in"]
+        with patch.object(app_module, "_run_spotify_import_job") as worker:
+            app_module.run_job(key, "imports")
+            worker.assert_not_called()
+        assert not list(staging._directory().iterdir())
+
+    def test_failed_enqueue_and_poison_are_terminal(self, client, spotify_oauth_env):
+        _login_spotify(client, "owner")
+        with patch.object(jobs, "enqueue", side_effect=OSError("offline")) as enqueue:
+            assert _stage_upload(client, [("a.json", b"[]")]).status_code == 503
+            failed = enqueue.call_args.args[0]["id"]
+        with patch.object(jobs, "enqueue"):
+            key = _stage_upload(client, [("b.json", b"[]")]).json["job_id"]
+        app_module.run_job(key, "imports", poison=True)
+        for job_id in (failed, key):
+            result = client.get(f"/api/spotify/import-progress?job_id={job_id}").json
+            assert result["stage"] == "error" and not result["active"]
+        assert not list(staging._directory().iterdir())
+
+    def test_legacy_upload_limit_and_expired_grant(self, client, spotify_oauth_env):
+        _login_spotify(client, "owner")
+        legacy = client.post("/api/spotify/upload")
+        assert legacy.status_code == 410 and "Refresh" in legacy.json["error"]
+        files = [{"name": "a.json", "size": 2}]
+        init = "/api/spotify/upload/init"
+        assert client.post(init, json={"files": files + [
+            {"name": "b.zip", "size": 500 * 1024 * 1024}
+        ]}).status_code == 400
+        grant = client.post(init, json={"files": files}).json
+        with patch("time.time", return_value=time.time() + staging.GRANT_SECONDS + 1):
+            assert client.put(grant["uploads"][0]["url"], data=b"[]").status_code == 410
+
+    def test_version_and_type_checked_before_dispatch(self, client, spotify_oauth_env):
+        _login_spotify(client, "owner")
+        with patch.object(jobs, "enqueue") as enqueue:
+            assert _stage_upload(client, [("a.zip", b"[]")]).status_code == 400
+            init = client.post("/api/spotify/upload/init", json={
+                "files": [{"name": "a.json", "size": 2}]
+            }).json
+            url = init["uploads"][0]["url"]
+            assert client.put(url, data=b"[]").status_code == 201
+            assert client.put(url, data=b"[]").status_code == 412
+            assert client.post("/api/spotify/upload/finalize", json={
+                "job_id": init["job_id"], "etags": ["wrong"]
+            }).status_code == 400
+            enqueue.assert_not_called()
+        assert not list(staging._directory().iterdir())
+
+    def test_malformed_and_oversized_archive(self, client, spotify_oauth_env, monkeypatch):
+        _login_spotify(client, "owner")
+        buf = _io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("endsong_1.json", b"[" + b" " * 4096 + b"]")
+        monkeypatch.setattr(app_module, "MAX_PER_ENTRY_UNCOMPRESSED_BYTES", 4096)
+        for payload in (b"PK\x03\x04broken", buf.getvalue()):
+            key = _stage_upload(client, [("bad.zip", payload)]).json["job_id"]
+            assert client.get(f"/api/spotify/import-progress?job_id={key}").json["stage"] == "error"
+        assert not list(staging._directory().iterdir())
+
     def test_upload_requires_session(self, client, spotify_oauth_env):
         resp = client.post(
             "/api/spotify/upload",
@@ -1526,11 +1730,7 @@ class TestSpotifyUpload:
             zf.writestr("Spotify Extended Streaming History/ReadMeFirst.pdf", b"%PDF-")
             zf.writestr("Streaming_History_Audio_2014.json:Zone.Identifier", b"junk")
         zip_buf.seek(0)
-        post_resp = client.post(
-            "/api/spotify/upload",
-            data={"files": (zip_buf, "spotify.zip")},
-            content_type="multipart/form-data",
-        )
+        post_resp = _stage_upload(client, [("spotify.zip", zip_buf.getvalue())])
         resp = _await_spotify_import(client, post_resp)
         assert resp.status_code == 200
         body = resp.get_json()

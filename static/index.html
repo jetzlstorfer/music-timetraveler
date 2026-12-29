@@ -1190,12 +1190,13 @@
                 <div class="text-xs font-semibold text-stone-200">Backfill multi-year history</div>
                 <div class="mt-1 text-xs text-stone-400">
                   Spotify only exposes the ~50 most-recent plays via API. Upload your
-                  <em>Extended Streaming History</em> to get years of data.
+                  <em>Extended Streaming History</em> to get years of data (up to 100 JSON or ZIP files, 500 MiB total).
                   <a class="text-emerald-300 hover:text-emerald-200 underline" href="https://www.spotify.com/account/privacy/" target="_blank" rel="noreferrer">Request your export &rarr;</a>
                 </div>
-                <div id="spotify-form" class="mt-2 flex flex-col gap-2 sm:flex-row sm:items-center">
+                <div id="spotify-form" class="mt-2 flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
                   <input id="spotify-files-input" class="text-xs text-stone-300 file:mr-3 file:rounded-md file:border-0 file:bg-emerald-600/80 file:px-3 file:py-2 file:text-xs file:text-white hover:file:bg-emerald-500" type="file" accept=".json,.zip" multiple />
                   <button id="spotify-upload-btn" class="primary-button px-4 py-2 text-sm" type="button">Upload</button>
+                  <button id="spotify-upload-cancel-btn" class="ghost-button hidden px-4 py-2 text-sm" type="button">Cancel</button>
                 </div>
                 <div id="spotify-upload-status" class="mt-2 text-xs text-stone-400" aria-live="polite"></div>
                 <div id="spotify-upload-progress" class="mt-1 hidden">
@@ -1409,6 +1410,7 @@
     const spotifyForm = document.getElementById('spotify-form');
     const spotifyFilesInput = document.getElementById('spotify-files-input');
     const spotifyUploadBtn = document.getElementById('spotify-upload-btn');
+    const spotifyUploadCancelBtn = document.getElementById('spotify-upload-cancel-btn');
     const spotifyUploadStatus = document.getElementById('spotify-upload-status');
     const spotifyUploadProgress = document.getElementById('spotify-upload-progress');
     const spotifyUploadBar = document.getElementById('spotify-upload-bar');
@@ -1611,13 +1613,6 @@
       return `Lookup time ${duration}${data.cached ? ' from cache' : ''}`;
     }
 
-    function createLookupId() {
-      if (window.crypto && typeof window.crypto.randomUUID === 'function') {
-        return window.crypto.randomUUID();
-      }
-      return `lookup-${Date.now()}-${Math.random().toString(16).slice(2)}`;
-    }
-
     // Pending lookup resolvers keyed by lookup ID to avoid cross-talk between overlapping lookups.
     const pendingLookupResolvers = new Map();
 
@@ -1664,7 +1659,7 @@
     }
 
     function applyLookupProgress(progress, lookupId) {
-      if (!progress || !progress.found) return;
+      if (lookupId !== currentLookupId || !progress || !progress.found) return;
       if (progress.status) {
         loadingStatusText.textContent = progress.status;
       }
@@ -2011,6 +2006,7 @@
     });
 
     spotifyLogoutBtn.addEventListener('click', async () => {
+      cancelSpotifyUpload();
       try {
         await fetch('/api/spotify/logout', { method: 'POST' });
       } catch {}
@@ -2041,6 +2037,7 @@
     spotifyClearBtn.addEventListener('click', async () => {
       if (!spotifyLoggedIn) return;
       if (!confirm('Delete all your imported Spotify plays from this server? You will stay logged in.')) return;
+      cancelSpotifyUpload();
       try {
         const res = await fetch('/api/spotify/data', { method: 'DELETE' });
         const body = await res.json().catch(() => ({}));
@@ -2088,88 +2085,195 @@
       }
     });
 
-    spotifyUploadBtn.addEventListener('click', () => uploadSpotifyFiles());
+    let activeSpotifyUpload = null;
+    spotifyUploadBtn.addEventListener('click', uploadSpotifyFiles);
+    spotifyUploadCancelBtn.addEventListener('click', cancelSpotifyUpload);
+
+    class SpotifyUploadError extends Error {}
+
+    async function postSpotifyUpload(action, data, signal = AbortSignal.timeout(60000)) {
+      const res = await fetch(`/api/spotify/upload/${action}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(data),
+        signal,
+      });
+      if (action === 'cancel' && res.status === 204) return;
+      const body = await res.json().catch(() => null);
+      if (!res.ok || !body?.ok) {
+        throw new SpotifyUploadError(res.status === 401
+          ? 'Your Spotify session expired. Log in and try again.'
+          : `Upload request failed (HTTP ${res.status}). Please try again.`);
+      }
+      return body;
+    }
+
+    async function cancelSpotifyJob(jobId) {
+      try {
+        await postSpotifyUpload('cancel', { job_id: jobId });
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function cancelSpotifyUpload() {
+      const upload = activeSpotifyUpload;
+      if (!upload || upload.controller.signal.aborted) return;
+      spotifyUploadCancelBtn.disabled = true;
+      spotifyUploadStatus.textContent = 'Cancelling…';
+      upload.controller.abort();
+      if (upload.jobId) upload.cancellation = cancelSpotifyJob(upload.jobId);
+    }
+
+    async function putSpotifyFile(url, file, signal, onProgress) {
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        signal.throwIfAborted();
+        const xhr = new XMLHttpRequest();
+        xhr.open('PUT', url);
+        xhr.withCredentials = false;
+        xhr.timeout = 30 * 60 * 1000;
+        xhr.setRequestHeader('x-ms-blob-type', 'BlockBlob');
+        xhr.setRequestHeader('x-ms-version', '2023-11-03');
+        xhr.setRequestHeader('If-None-Match', '*');
+        xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+        xhr.upload.onprogress = event => onProgress(event.loaded);
+        const abort = () => xhr.abort();
+        signal.addEventListener('abort', abort);
+        try {
+          await new Promise(resolve => {
+            xhr.onloadend = resolve;
+            xhr.send(file);
+          });
+        } finally {
+          signal.removeEventListener('abort', abort);
+        }
+        signal.throwIfAborted();
+        if (xhr.status === 201) {
+          const etag = xhr.getResponseHeader('ETag');
+          if (etag) return etag;
+          throw new SpotifyUploadError('Could not verify the uploaded file. Please try again.');
+        }
+        // A lost response can leave the blob committed. Finalization verifies it independently.
+        if (attempt > 1 && (xhr.status === 409 || xhr.status === 412)) return null;
+        const transient = [0, 408, 429].includes(xhr.status) || xhr.status >= 500;
+        if (!transient || attempt === 3) {
+          const reason = xhr.status ? `HTTP ${xhr.status}` : 'network error';
+          throw new SpotifyUploadError(`Upload failed (${reason}). Please try again.`);
+        }
+        spotifyUploadStatus.textContent = `Retrying upload… (attempt ${attempt + 1} of 3)`;
+        await new Promise(resolve => setTimeout(resolve, 500 * attempt));
+      }
+    }
 
     async function uploadSpotifyFiles() {
+      if (activeSpotifyUpload) return;
       if (!spotifyLoggedIn) {
         showSpotifyError('Log in with Spotify first.');
         return;
       }
       clearSpotifyError();
       const files = Array.from(spotifyFilesInput.files || []);
-      if (!files.length) {
-        spotifyUploadStatus.textContent = 'Select at least one .json or .zip file.';
+      if (!files.length || files.length > 100 || files.some(f => !f.size || !/\.(json|zip)$/i.test(f.name))) {
+        spotifyUploadStatus.textContent = 'Select 1 to 100 non-empty .json or .zip files.';
         return;
       }
       const totalSize = files.reduce((sum, f) => sum + f.size, 0);
       if (totalSize > 500 * 1024 * 1024) {
-        spotifyUploadStatus.textContent = 'Selected files exceed the 500 MB upload limit.';
+        spotifyUploadStatus.textContent = 'Selected files exceed the 500 MiB upload limit.';
         return;
       }
 
-      const fd = new FormData();
-      files.forEach((f) => fd.append('files', f));
-
+      const upload = { controller: new AbortController(), jobId: null, cancellation: null };
+      activeSpotifyUpload = upload;
+      const { signal } = upload.controller;
+      let queued = false;
+      spotifyFilesInput.disabled = true;
       spotifyUploadBtn.disabled = true;
-      spotifyUploadStatus.textContent = 'Uploading…';
+      spotifyUploadCancelBtn.disabled = false;
+      spotifyUploadCancelBtn.classList.remove('hidden');
+      spotifyUploadStatus.textContent = 'Preparing upload…';
       spotifyUploadProgress.classList.remove('hidden');
       spotifyUploadBar.style.width = '0%';
 
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/spotify/upload');
-      // Cookie is sent automatically; no header needed.
-      const switchToProcessing = () => {
+      try {
+        // Let init return its ID even on cancellation, so we can clean up the staged job.
+        const init = await postSpotifyUpload('init', {
+          files: files.map(({ name, size }) => ({ name, size })),
+        });
+        upload.jobId = init.job_id;
+        signal.throwIfAborted();
+        if (!upload.jobId || !Array.isArray(init.uploads) || init.uploads.length !== files.length ||
+            init.uploads.some(item => !item?.url)) {
+          throw new SpotifyUploadError('Could not prepare all files for upload. Please try again.');
+        }
+        const etags = [];
+        let uploaded = 0;
+        for (const [index, file] of files.entries()) {
+          const updateProgress = loaded => {
+            const pct = Math.floor(100 * (uploaded + loaded) / totalSize);
+            spotifyUploadBar.style.width = pct + '%';
+            spotifyUploadStatus.textContent = `Uploading… ${pct}% · file ${index + 1}/${files.length}`;
+          };
+          updateProgress(0);
+          etags.push(await putSpotifyFile(init.uploads[index].url, file, signal, updateProgress));
+          uploaded += file.size;
+        }
+
         spotifyUploadBar.style.width = '100%';
         spotifyUploadBar.classList.add('bar-processing');
+        spotifyUploadStatus.textContent = 'Upload complete. Verifying files…';
+        const result = await postSpotifyUpload('finalize', { job_id: upload.jobId, etags }, signal);
+        if (result.job_id !== upload.jobId || result.files_queued !== files.length) {
+          throw new SpotifyUploadError('Could not confirm the import of all files. Please try again.');
+        }
+        queued = true;
         spotifyUploadStatus.textContent =
           'Upload complete. Processing on server… parsing JSON, filtering podcasts/short plays, and saving to the database.';
-      };
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) {
-          const pct = Math.round((event.loaded / event.total) * 100);
-          if (pct < 100) {
-            spotifyUploadBar.style.width = pct + '%';
-            spotifyUploadStatus.textContent = `Uploading… ${pct}%`;
-          }
+        await pollSpotifyImport(upload.jobId, signal);
+      } catch (err) {
+        spotifyUploadCancelBtn.disabled = true;
+        if (signal.aborted) {
+          const cancelled = !upload.jobId || await (upload.cancellation || cancelSpotifyJob(upload.jobId));
+          spotifyUploadStatus.textContent = cancelled ? 'Import cancelled.' : 'Could not confirm cancellation. Check your Spotify data.';
+        } else {
+          // Never render network exception text, which can contain signed upload URLs.
+          spotifyUploadStatus.textContent = err instanceof SpotifyUploadError
+            ? err.message : 'Could not reach the server. Please try again.';
+          if (upload.jobId && !queued) await cancelSpotifyJob(upload.jobId);
         }
-      };
-      xhr.upload.onload = () => switchToProcessing();
-      xhr.onload = () => {
-        let body;
-        try { body = JSON.parse(xhr.responseText); } catch { body = null; }
-        if (xhr.status === 202 && body && body.ok && body.job_id) {
-          pollSpotifyImport(body.job_id);
-          return;
-        }
+      } finally {
+        activeSpotifyUpload = null;
+        spotifyFilesInput.disabled = false;
         spotifyUploadBtn.disabled = false;
+        spotifyUploadCancelBtn.classList.add('hidden');
         spotifyUploadBar.classList.remove('bar-processing');
-        const msg = (body && body.error) || `Upload failed (HTTP ${xhr.status}).`;
-        spotifyUploadStatus.textContent = msg;
-      };
-      xhr.onerror = () => {
-        spotifyUploadBtn.disabled = false;
-        spotifyUploadBar.classList.remove('bar-processing');
-        spotifyUploadStatus.textContent = 'Upload failed (network error).';
-      };
-      xhr.send(fd);
+        spotifyUploadProgress.classList.add('hidden');
+      }
     }
 
-    async function pollSpotifyImport(jobId) {
+    async function pollSpotifyImport(jobId, signal) {
       const filteredTip = `<span class="info-tip" title="Plays excluded from import: podcasts/audiobooks (no track metadata) and very short plays (under 30 seconds). This matches Spotify's own counting threshold." aria-label="What does filtered mean?">?</span>`;
-      let lastError = '';
+      let failures = 0;
       while (true) {
-        let payload = null;
+        signal.throwIfAborted();
+        let payload;
         try {
-          const res = await fetch(`/api/spotify/import-progress?job_id=${encodeURIComponent(jobId)}`);
-          payload = await res.json();
+          const res = await fetch(`/api/spotify/import-progress?job_id=${encodeURIComponent(jobId)}`, { signal });
+          if (res.status >= 500 || res.status === 429) throw new Error();
           if (!res.ok) {
-            lastError = (payload && payload.error) || `Progress check failed (HTTP ${res.status}).`;
-            break;
+            throw new SpotifyUploadError(`Progress check failed (HTTP ${res.status}).`);
           }
+          payload = await res.json();
+          failures = 0;
         } catch (err) {
-          lastError = 'Lost connection to the server while importing. Refresh to check progress.';
-          break;
+          if (signal.aborted || err instanceof SpotifyUploadError) throw err;
+          if (++failures >= 3) throw new SpotifyUploadError('Lost connection to the server. Your import may still be running.');
+          spotifyUploadStatus.textContent = 'Reconnecting to check import progress…';
+          await new Promise(resolve => setTimeout(resolve, 1500 * failures));
+          continue;
         }
+        signal.throwIfAborted();
         const imported = Number(payload.imported || 0);
         const filtered = Number(payload.filtered || 0);
         const filesDone = Number(payload.files_done || 0);
@@ -2177,9 +2281,6 @@
         const fileWord = filesTotal === 1 ? 'file' : 'files';
 
         if (payload.stage === 'done') {
-          spotifyUploadBtn.disabled = false;
-          spotifyUploadBar.classList.remove('bar-processing');
-          spotifyUploadBar.style.width = '100%';
           spotifyHasData = true;
           spotifyStats = payload.stats || null;
           spotifyUploadStatus.innerHTML =
@@ -2193,24 +2294,23 @@
           loadRecentSearches();
           return;
         }
+        if (payload.stage === 'cancelled') {
+          spotifyUploadStatus.textContent = 'Import cancelled.';
+          return;
+        }
         if (payload.stage === 'error') {
-          spotifyUploadBtn.disabled = false;
-          spotifyUploadBar.classList.remove('bar-processing');
-          spotifyUploadStatus.textContent = `Import failed: ${payload.error || 'Unknown error.'}`;
+          spotifyUploadStatus.textContent = 'Import failed. Check your Spotify export files and try again.';
           return;
         }
 
         const fileMsg = filesTotal > 1 ? ` · file ${Math.min(filesDone + 1, filesTotal)}/${filesTotal}` : '';
-        const currentFile = payload.current_file ? ` (${payload.current_file.split('::').pop()})` : '';
+        const currentFile = payload.current_file && !/[?]|:\/\//.test(payload.current_file)
+          ? ` (${payload.current_file.split('::').pop()})` : '';
         spotifyUploadStatus.textContent =
           `Saving to database… ${imported.toLocaleString()} plays imported, ` +
           `${filtered.toLocaleString()} filtered${fileMsg}${currentFile}`;
         await new Promise((r) => setTimeout(r, 1500));
       }
-
-      spotifyUploadBtn.disabled = false;
-      spotifyUploadBar.classList.remove('bar-processing');
-      spotifyUploadStatus.textContent = lastError;
     }
 
     connectBtn.addEventListener('click', () => {
@@ -2656,15 +2756,14 @@
       searchInput.value = `${track.name} — ${track.artist}`;
       searchClearBtn.classList.add('visible');
       resultCard.classList.remove('show');
-      const lookupId = createLookupId();
+      // Distinguish overlapping requests until the server assigns a lookup ID.
+      let lookupId = Symbol();
       currentLookupId = lookupId;
-      console.info('[lookup:start]', { username: currentUsername, track: track.name, artist: track.artist });
       startLoadingAnimation();
       loadingScreen.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      startLookupProgressPolling(lookupId);
 
       try {
-        let firstListenUrl = `/api/first-listen?track=${encodeURIComponent(track.name)}&artist=${encodeURIComponent(track.artist)}&lookup_id=${encodeURIComponent(lookupId)}`;
+        let firstListenUrl = `/api/first-listen?track=${encodeURIComponent(track.name)}&artist=${encodeURIComponent(track.artist)}`;
         if (currentUsername) {
           firstListenUrl += `&username=${encodeURIComponent(currentUsername)}`;
         }
@@ -2676,13 +2775,15 @@
         }
         const res = await fetch(firstListenUrl);
         const body = await res.json();
+        if (lookupId !== currentLookupId) return;
 
         let data;
-        if (res.status === 202 && body.accepted) {
-          // Async lookup — wait for result via progress polling.
-          // Safety timeout: if the server never delivers a result within 10
-          // minutes, give up so the UI doesn't hang forever.
-          data = await awaitLookupResult(lookupId);
+        if (res.status === 202) {
+          if (!body.lookup_id) throw new Error('Missing lookup ID');
+          lookupId = body.lookup_id;
+          const result = awaitLookupResult(lookupId);
+          startLookupProgressPolling(lookupId);
+          data = await result;
         } else {
           data = body;
         }
@@ -2693,14 +2794,6 @@
 
         stopLoadingAnimation();
         currentLookupId = '';
-        console.info('[lookup:done]', {
-          track: data.track || track.name,
-          artist: data.artist || track.artist,
-          found: data.found,
-          cached: data.cached,
-          elapsed_ms: data.elapsed_ms,
-          date_unavailable: data.date_unavailable,
-        });
 
         if (data.error) {
           showError(data.error);
@@ -2810,7 +2903,6 @@
         }
         stopLoadingAnimation();
         currentLookupId = '';
-        console.error('[lookup:error]', { username: currentUsername, track: track.name, artist: track.artist, error: err && err.message ? err.message : err });
         showError('Something went wrong. Please try again.');
       }
     }

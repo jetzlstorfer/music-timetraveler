@@ -1,37 +1,87 @@
-name: Lint and Build
+name: Verify Functions package
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
+  workflow_call:
+    outputs:
+      digest:
+        description: SHA-256 of the ZIP exercised by the native Functions host
+        value: ${{ jobs.verify.outputs.digest }}
 
 permissions:
   contents: read
 
 jobs:
-  lint-build:
-    runs-on: ubuntu-latest
-
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      digest: ${{ steps.package.outputs.digest }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
-          python-version: "3.12"
-          cache: "pip"
-          cache-dependency-path: requirements.txt
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements*.txt
 
-      - name: Install dependencies
+      - name: Validate infrastructure locally
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install ruff
+          az bicep build --file infra/main.bicep --stdout > /dev/null
+          python -m json.tool infra/main.parameters.json > /dev/null
 
-      - name: Lint
-        run: ruff check . --select E9,F63,F7,F82
+      - name: Lint and run unit tests
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          python -m pip install -r requirements-dev.txt
+          make lint test
 
-      - name: Build
-        run: python -m compileall .
+      - name: Build Linux x64 deployment ZIP
+        id: package
+        run: |
+          mkdir package
+          cp -r host.json requirements.txt static package/
+          for file in *.py; do
+            case "$file" in test*|smoke_host.py) continue ;; esac
+            cp "$file" package/
+          done
+          python -m pip install --only-binary=:all: --no-compile \
+            --platform manylinux_2_34_x86_64 --platform manylinux_2_28_x86_64 \
+            --platform manylinux_2_17_x86_64 --platform manylinux2014_x86_64 \
+            --target package/.python_packages/lib/site-packages -r requirements.txt
+          (cd package && zip -qr ../functions.zip .)
+          echo "digest=$(sha256sum functions.zip | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+
+      - name: Install Functions Core Tools and Azurite
+        run: npm install --global azure-functions-core-tools@4 azurite@3
+
+      - name: Exercise the extracted ZIP against isolated local storage
+        env:
+          FUNCTIONS_CORE_TOOLS_TELEMETRY_OPTOUT: '1'
+        run: |
+          azurite --silent --skipApiVersionCheck --location .azurite &
+          emulator=$!
+          trap 'kill "$emulator"' EXIT
+          for port in 10000 10001 10002; do
+            curl -sS --retry 20 --retry-connrefused --retry-delay 1 "http://127.0.0.1:$port/" -o /dev/null
+          done
+          unzip -q functions.zip -d smoke
+          cp smoke_host.py smoke/
+          python -m venv .hostenv
+          source .hostenv/bin/activate
+          cd smoke
+          export PYTHONPATH="$PWD/.python_packages/lib/site-packages"
+          python smoke_host.py
+
+      - name: Save verified ZIP for this deployment only
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v6
+        with:
+          name: functions-zip
+          path: functions.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
