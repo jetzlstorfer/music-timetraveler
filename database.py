@@ -10,13 +10,18 @@ cache as a simple key-value store with history queries by username.
 """
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+
+from azure.core import MatchConditions
 
 try:
     from azure.cosmos import CosmosClient, PartitionKey
@@ -78,7 +83,14 @@ def _artist_first_listen_item_id(username: str, artist: str) -> str:
 
 
 def _use_cosmos_backend() -> bool:
-    return bool(_cosmos_connection_string() or (_cosmos_endpoint() and _cosmos_key()))
+    configured = bool(_cosmos_connection_string() or (_cosmos_endpoint() and _cosmos_key()))
+    if not configured and production():
+        raise RuntimeError("Cosmos DB is required on Azure")
+    return configured
+
+
+def production() -> bool:
+    return os.getenv("REQUIRE_COSMOS") == "1" or bool(os.getenv("WEBSITE_INSTANCE_ID"))
 
 
 def _sqlite_db_path() -> str:
@@ -107,11 +119,13 @@ def _cosmos_container_name() -> str:
     return os.getenv("COSMOS_CONTAINER_NAME", DEFAULT_COSMOS_CONTAINER_NAME).strip() or DEFAULT_COSMOS_CONTAINER_NAME
 
 
-def _sqlite_connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(_sqlite_db_path(), timeout=SQLITE_TIMEOUT_SECONDS)
-    conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout = {SQLITE_TIMEOUT_SECONDS * 1000}")
-    return conn
+@contextmanager
+def _sqlite_connect() -> Iterator[sqlite3.Connection]:
+    with closing(sqlite3.connect(_sqlite_db_path(), timeout=SQLITE_TIMEOUT_SECONDS)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute(f"PRAGMA busy_timeout = {SQLITE_TIMEOUT_SECONDS * 1000}")
+        with conn:
+            yield conn
 
 
 def _is_locked_error(exc: sqlite3.OperationalError) -> bool:
@@ -119,6 +133,11 @@ def _is_locked_error(exc: sqlite3.OperationalError) -> bool:
 
 
 def _create_sqlite_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY, version INTEGER NOT NULL, expires REAL NOT NULL, body TEXT NOT NULL
+        )
+    """)
     # Lightweight migration: the Spotify-OAuth rework changed the schema of
     # spotify_profiles (token_hash -> refresh_token_encrypted) and added
     # spotify_sessions. Older local DBs created before the rework still have
@@ -270,12 +289,17 @@ def _get_cosmos_container():
                 "Cosmos DB is selected but no credentials were provided. Set COSMOS_CONNECTION_STRING or COSMOS_ENDPOINT and COSMOS_KEY."
             )
 
-        database = client.create_database_if_not_exists(id=database_name)
-        container = database.create_container_if_not_exists(
-            id=container_name,
-            partition_key=PartitionKey(path="/username_normalized"),
-        )
+        if production():
+            database = client.get_database_client(database_name)
+            container = database.get_container_client(container_name)
+        else:
+            database = client.create_database_if_not_exists(id=database_name)
+            container = database.create_container_if_not_exists(
+                id=container_name,
+                partition_key=PartitionKey(path="/username_normalized"),
+            )
 
+        _COSMOS_EXTRA_CONTAINERS.clear()
         _COSMOS_SIGNATURE = signature
         _COSMOS_CLIENT = client
         _COSMOS_DATABASE = database
@@ -293,10 +317,14 @@ def _get_cosmos_named_container(container_name: str, partition_key_path: str):
             return cached
         if _COSMOS_DATABASE is None:
             raise RuntimeError("Cosmos database is not initialized")
-        container = _COSMOS_DATABASE.create_container_if_not_exists(
-            id=container_name,
-            partition_key=PartitionKey(path=partition_key_path),
-        )
+        if production():
+            container = _COSMOS_DATABASE.get_container_client(container_name)
+        else:
+            container = _COSMOS_DATABASE.create_container_if_not_exists(
+                id=container_name,
+                partition_key=PartitionKey(path=partition_key_path),
+                **({"default_ttl": -1} if container_name == "jobs" else {}),
+            )
         _COSMOS_EXTRA_CONTAINERS[container_name] = container
         return container
 
@@ -311,6 +339,84 @@ def _spotify_plays_container():
 
 def _spotify_sessions_container():
     return _get_cosmos_named_container(COSMOS_SPOTIFY_SESSIONS_CONTAINER, "/session_id_hash")
+
+
+def _jobs():
+    return _get_cosmos_named_container("jobs", "/id")
+
+
+class JobConflict(Exception):
+    """Another caller changed, consumed, or expired this version."""
+
+
+def read_job(key: str) -> dict | None:
+    if _use_cosmos_backend():
+        try:
+            doc = _jobs().read_item(item=key, partition_key=key)
+        except cosmos_exceptions.CosmosResourceNotFoundError:
+            return None
+    else:
+        _sqlite_init_db()
+        with _sqlite_connect() as conn:
+            row = conn.execute("SELECT body, version FROM jobs WHERE id=?", (key,)).fetchone()
+        if not row:
+            return None
+        doc = dict(json.loads(row["body"]), _etag=row["version"])
+    return doc if doc["expires"] > time.time() else None
+
+
+def write_job(doc: dict, *, delete: bool = False) -> None:
+    """Compare-and-swap; refresh the caller's version only after a successful write."""
+    version = doc.get("_etag")
+    key = doc["id"]
+    if _use_cosmos_backend():
+        store = _jobs()
+        condition = {"etag": version, "match_condition": MatchConditions.IfNotModified}
+        try:
+            if delete:
+                store.delete_item(key, partition_key=key, **condition)
+            elif version is None:
+                doc["_etag"] = store.create_item(doc)["_etag"]
+            else:
+                doc["_etag"] = store.replace_item(key, doc, **condition)["_etag"]
+        except cosmos_exceptions.CosmosHttpResponseError as exc:
+            if exc.status_code in (404, 409, 412):
+                raise JobConflict from exc
+            raise
+        return
+    _sqlite_init_db()
+    with _sqlite_connect() as conn:
+        if delete:
+            result = conn.execute("DELETE FROM jobs WHERE id=? AND version=?", (key, version))
+        elif version is None:
+            conn.execute("DELETE FROM jobs WHERE expires <= ?", (time.time(),))
+            result = conn.execute(
+                "INSERT OR IGNORE INTO jobs VALUES (?, 1, ?, ?)",
+                (key, doc["expires"], json.dumps(doc)),
+            )
+        else:
+            result = conn.execute(
+                "UPDATE jobs SET version=version+1, expires=?, body=? WHERE id=? AND version=?",
+                (doc["expires"], json.dumps(doc), key, version),
+            )
+        if result.rowcount != 1:
+            raise JobConflict
+    doc["_etag"] = (version or 0) + 1
+
+
+def subject_jobs(subject: str) -> list[dict]:
+    if _use_cosmos_backend():
+        return list(_jobs().query_items(
+            query="SELECT * FROM c WHERE c.subject = @subject",
+            parameters=[{"name": "@subject", "value": subject}],
+            enable_cross_partition_query=True,
+        ))
+    _sqlite_init_db()
+    with _sqlite_connect() as conn:
+        rows = conn.execute(
+            "SELECT body, version FROM jobs WHERE json_extract(body, '$.subject') = ?", (subject,)
+        )
+        return [dict(json.loads(row["body"]), _etag=row["version"]) for row in rows]
 
 
 def _spotify_play_doc_id(profile_id: str, played_at: str, track: str, artist: str) -> str:
@@ -623,7 +729,9 @@ def _sqlite_save_artist_first_listen(
 
 
 def _cosmos_init_db() -> None:
-    _get_cosmos_container()
+    for container in (_get_cosmos_container(), _spotify_profiles_container(),
+                      _spotify_plays_container(), _spotify_sessions_container(), _jobs()):
+        container.read()
 
 
 def _cosmos_get_cached(username: str, track: str, artist: str) -> dict | None:
@@ -979,8 +1087,9 @@ def update_spotify_refresh_token(profile_id: str, refresh_token_encrypted: str) 
             doc = container.read_item(item=normalized, partition_key=normalized)
         except cosmos_exceptions.CosmosResourceNotFoundError:
             return
-        doc["refresh_token_encrypted"] = refresh_token_encrypted
-        container.upsert_item(body=doc)
+        container.patch_item(normalized, partition_key=normalized, patch_operations=[
+            {"op": "set", "path": "/refresh_token_encrypted", "value": refresh_token_encrypted}
+        ], etag=doc["_etag"], match_condition=MatchConditions.IfNotModified)
         return
     _sqlite_init_db()
     with _sqlite_connect() as conn:
@@ -997,11 +1106,11 @@ def update_spotify_last_sync(profile_id: str, when_iso: str | None = None) -> No
         container = _spotify_profiles_container()
         normalized = _normalize_lookup_value(profile_id)
         try:
-            doc = container.read_item(item=normalized, partition_key=normalized)
+            container.patch_item(normalized, partition_key=normalized, patch_operations=[
+                {"op": "set", "path": "/last_sync_at", "value": when_iso}
+            ])
         except cosmos_exceptions.CosmosResourceNotFoundError:
             return
-        doc["last_sync_at"] = when_iso
-        container.upsert_item(body=doc)
         return
     _sqlite_init_db()
     with _sqlite_connect() as conn:
@@ -1108,9 +1217,12 @@ def verify_spotify_session(session_id: str) -> str | None:
             doc["last_used_at"] = now.isoformat()
             doc["expires_at"] = (now + timedelta(seconds=SPOTIFY_SESSION_TTL_SECONDS)).isoformat()
             try:
-                container.upsert_item(body=doc)
-            except Exception:  # noqa: BLE001
-                pass
+                container.replace_item(sid_hash, doc, etag=doc["_etag"],
+                                       match_condition=MatchConditions.IfNotModified)
+            except cosmos_exceptions.CosmosResourceNotFoundError:
+                return None
+            except cosmos_exceptions.CosmosAccessConditionFailedError:
+                return verify_spotify_session(session_id)
         return doc.get("profile_id") or None
 
     _sqlite_init_db()
@@ -1177,7 +1289,7 @@ def delete_all_spotify_sessions(profile_id: str) -> None:
         conn.commit()
 
 
-def save_spotify_plays(profile_id: str, plays: list[dict]) -> int:
+def save_spotify_plays(profile_id: str, plays: list[dict], *, batch_id: str = "") -> int:
     """Bulk-insert Spotify plays. Returns the number of newly-inserted rows.
 
     Each *play* dict must have keys: track, artist, album, played_at,
@@ -1189,35 +1301,25 @@ def save_spotify_plays(profile_id: str, plays: list[dict]) -> int:
     if _use_cosmos_backend():
         container = _spotify_plays_container()
         normalized = _normalize_lookup_value(profile_id)
-        # Count existing plays so we can report how many are *new* this upload.
-        # Re-uploads still upsert every doc, which refreshes their 90-day TTL.
-        before_items = list(container.query_items(
-            query="SELECT VALUE COUNT(1) FROM c WHERE c.profile_id_normalized = @p",
-            parameters=[{"name": "@p", "value": normalized}],
-            partition_key=normalized,
-        ))
-        before = int(before_items[0]) if before_items else 0
+        docs = {doc["id"]: doc for doc in (_spotify_play_doc(profile_id, p) for p in plays)}
 
-        docs = [_spotify_play_doc(profile_id, p) for p in plays]
-
-        def _upsert_one(doc):
+        def _save_one(doc):
+            # Keep the first writer's receipt so a crash between the play write
+            # and the job checkpoint cannot undercount or double-count progress.
+            if batch_id:
+                doc["insert_batch"] = batch_id
             try:
-                container.upsert_item(body=doc)
-            except cosmos_exceptions.CosmosHttpResponseError:
-                # SDK already retries 429s; surface other errors as a skip.
-                return False
+                container.create_item(body=doc)
+            except cosmos_exceptions.CosmosResourceExistsError:
+                previous = container.read_item(doc["id"], partition_key=normalized)
+                doc["insert_batch"] = previous.get("insert_batch", "")
+                container.replace_item(doc["id"], doc, etag=previous["_etag"],
+                                       match_condition=MatchConditions.IfNotModified)
+                return bool(batch_id and doc["insert_batch"] == batch_id)
             return True
 
         with ThreadPoolExecutor(max_workers=max(1, SPOTIFY_BULK_INSERT_WORKERS)) as ex:
-            list(ex.map(_upsert_one, docs))
-
-        after_items = list(container.query_items(
-            query="SELECT VALUE COUNT(1) FROM c WHERE c.profile_id_normalized = @p",
-            parameters=[{"name": "@p", "value": normalized}],
-            partition_key=normalized,
-        ))
-        after = int(after_items[0]) if after_items else before
-        return max(0, after - before)
+            return sum(ex.map(_save_one, docs.values()))
 
     _sqlite_init_db()
     rows = [
@@ -1233,24 +1335,23 @@ def save_spotify_plays(profile_id: str, plays: list[dict]) -> int:
         for p in plays
     ]
     with _sqlite_connect() as conn:
-        before = conn.execute(
-            "SELECT COUNT(*) AS c FROM spotify_history WHERE LOWER(profile_id) = LOWER(?)",
-            (profile_id,),
-        ).fetchone()["c"]
-        conn.executemany(
+        conn.execute("BEGIN IMMEDIATE")
+        if batch_id:
+            receipt = conn.execute("SELECT body FROM jobs WHERE id=?", (batch_id,)).fetchone()
+            if receipt:
+                return json.loads(receipt["body"])["count"]
+        inserted = conn.executemany(
             """
             INSERT OR IGNORE INTO spotify_history
                 (profile_id, track, artist, album, played_at, played_at_unix, ms_played)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
-        )
-        conn.commit()
-        after = conn.execute(
-            "SELECT COUNT(*) AS c FROM spotify_history WHERE LOWER(profile_id) = LOWER(?)",
-            (profile_id,),
-        ).fetchone()["c"]
-    return int(after) - int(before)
+        ).rowcount
+        if batch_id:
+            conn.execute("INSERT INTO jobs VALUES (?, 1, ?, ?)",
+                         (batch_id, time.time() + 86400, json.dumps({"count": inserted})))
+    return inserted
 
 
 def has_spotify_data(profile_id: str) -> bool:

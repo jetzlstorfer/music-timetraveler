@@ -3,7 +3,8 @@
 name: lastfm-timetraveler
 
 services:
-  web:
+  functions:
     project: .
-    host: containerapp
+    host: function
     language: python
+    resourceName: ${AZURE_FUNCTIONAPP_NAME}

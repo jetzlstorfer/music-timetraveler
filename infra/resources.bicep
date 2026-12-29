@@ -1,388 +1,273 @@
-@description('Name of the azd environment used for stable per-environment resource names.')
 param environmentName string
-
-@description('The location for all resources.')
 param location string
-
-@description('Tags to apply to all resources.')
 param tags object
-
-@description('Unique resource token derived from the subscription, environment name, and location.')
-@minLength(2)
 param resourceToken string
 
-@description('Last.fm API key stored as a Container App secret.')
 @secure()
-param lastfmApiKey string = ''
-
-@description('Spotify OAuth client id (https://developer.spotify.com/dashboard).')
-param spotifyClientId string = ''
-
-@description('Spotify OAuth client secret stored as a Container App secret.')
+param lastfmApiKey string
+param spotifyClientId string
 @secure()
-param spotifyClientSecret string = ''
-
-@description('Spotify OAuth redirect URI. Must match a value registered in the Spotify app dashboard.')
-param spotifyRedirectUri string = ''
-
-@description('Fernet key (32-byte url-safe base64) used to encrypt Spotify refresh tokens at rest.')
+param spotifyClientSecret string
+param spotifyRedirectUri string
 @secure()
-param spotifyTokenEncryptionKey string = ''
+param spotifyTokenEncryptionKey string
+param customDomainName string
 
-@description('Custom domain hostname to bind to the Container App (e.g. musictimetraveler.jetzlstorfer.org). Leave empty to skip custom domain binding.')
-param customDomainName string = ''
-
-@description('Resource ID of the managed certificate in the Container Apps Environment for the custom domain. Leave empty to skip custom domain binding.')
-param customDomainCertificateId string = ''
-
+// Keep the original naming formula. Never redeploy the account, database or legacy containers.
 var normalizedEnvironmentName = toLower(replace(replace(environmentName, '_', '-'), ' ', '-'))
-var compactEnvironmentName = take(toLower(replace(replace(replace(replace(environmentName, '-', ''), '_', ''), ' ', ''), '.', '')), 41)
-var acrName = 'acr${compactEnvironmentName}${take(resourceToken, 6)}'
-var logAnalyticsName = take('log-${normalizedEnvironmentName}', 63)
-var containerAppsEnvironmentName = take('cae-${normalizedEnvironmentName}', 32)
-var containerAppName = take('ca-${normalizedEnvironmentName}', 32)
-var cosmosAccountName = take('cosmos-${normalizedEnvironmentName}-${take(resourceToken, 6)}', 50)
-var cosmosDatabaseName = 'lastfm-timetraveler'
-var cosmosContainerName = 'searches'
-
-// Container Apps rejects secrets with empty values. Only include the Spotify
-// secrets/env vars when the caller actually provided them, so `azd up` works
-// even before the user registers a Spotify OAuth app. Same for Last.fm: the
-// app supports Spotify-only deployments, so an empty LASTFM_API_KEY must not
-// fail provisioning.
-var spotifyConfigured = !empty(spotifyClientId) && !empty(spotifyClientSecret) && !empty(spotifyRedirectUri) && !empty(spotifyTokenEncryptionKey)
-var lastfmConfigured = !empty(lastfmApiKey)
-var customDomainConfigured = !empty(customDomainName) && !empty(customDomainCertificateId)
-
-// ---------------------------------------------------------------------------
-// Log Analytics Workspace (required by Container Apps Environment)
-// ---------------------------------------------------------------------------
-resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2022-10-01' = {
-  name: logAnalyticsName
-  location: location
-  tags: tags
-  properties: {
-    sku: {
-      name: 'PerGB2018'
-    }
-    retentionInDays: 30
-  }
+resource cosmosAccount 'Microsoft.DocumentDB/databaseAccounts@2024-11-15' existing = {
+  name: take('cosmos-${normalizedEnvironmentName}-${take(resourceToken, 6)}', 50)
 }
 
-// ---------------------------------------------------------------------------
-// Azure Container Registry
-// ---------------------------------------------------------------------------
-resource acr 'Microsoft.ContainerRegistry/registries@2023-01-01-preview' = {
-  name: acrName
-  location: location
-  tags: tags
-  sku: {
-    name: 'Basic'
-  }
-  properties: {
-    adminUserEnabled: true
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Azure Cosmos DB for NoSQL (serverless cache store)
-// ---------------------------------------------------------------------------
-resource cosmosAccount 'Microsoft.DocumentDB/databaseAccounts@2024-11-15' = {
-  name: cosmosAccountName
-  location: location
-  kind: 'GlobalDocumentDB'
-  tags: tags
-  properties: {
-    databaseAccountOfferType: 'Standard'
-    locations: [
-      {
-        locationName: location
-        failoverPriority: 0
-        isZoneRedundant: false
-      }
-    ]
-    capabilities: [
-      {
-        name: 'EnableServerless'
-      }
-    ]
-    consistencyPolicy: {
-      defaultConsistencyLevel: 'Session'
-    }
-    backupPolicy: {
-      type: 'Periodic'
-      periodicModeProperties: {
-        backupIntervalInMinutes: 240
-        backupRetentionIntervalInHours: 8
-        backupStorageRedundancy: 'Local'
-      }
-    }
-    publicNetworkAccess: 'Enabled'
-    disableLocalAuth: false
-    minimalTlsVersion: 'Tls12'
-  }
-}
-
-resource cosmosDatabase 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases@2024-11-15' = {
-  name: cosmosDatabaseName
+resource cosmosDatabase 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases@2024-11-15' existing = {
   parent: cosmosAccount
-  properties: {
-    resource: {
-      id: cosmosDatabaseName
-    }
-  }
+  name: 'lastfm-timetraveler'
 }
 
-resource cosmosContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-11-15' = {
-  name: cosmosContainerName
+resource jobs 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-11-15' = {
   parent: cosmosDatabase
+  name: 'jobs'
   properties: {
     resource: {
-      id: cosmosContainerName
+      id: 'jobs'
       partitionKey: {
         paths: [
-          '/username_normalized'
+          '/id'
         ]
         kind: 'Hash'
         version: 2
       }
+      defaultTtl: -1
     }
   }
 }
 
-resource cosmosSpotifyProfilesContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-11-15' = {
-  name: 'spotify_profiles'
-  parent: cosmosDatabase
-  properties: {
-    resource: {
-      id: 'spotify_profiles'
-      partitionKey: {
-        paths: [
-          '/profile_id_normalized'
-        ]
-        kind: 'Hash'
-        version: 2
-      }
-      // 90-day TTL: documents auto-expire 90 days after their last write.
-      // The app refreshes the profile on every authenticated access so active
-      // users never lose their data; abandoned profiles age out automatically.
-      defaultTtl: 7776000
-    }
-  }
-}
-
-resource cosmosSpotifyPlaysContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-11-15' = {
-  name: 'spotify_plays'
-  parent: cosmosDatabase
-  properties: {
-    resource: {
-      id: 'spotify_plays'
-      partitionKey: {
-        paths: [
-          '/profile_id_normalized'
-        ]
-        kind: 'Hash'
-        version: 2
-      }
-      // 90-day TTL: play documents auto-expire 90 days after their last write.
-      // Re-uploading the same Spotify export upserts every play and refreshes
-      // its TTL, so users who keep their data fresh keep it indefinitely.
-      defaultTtl: 7776000
-    }
-  }
-}
-
-resource cosmosSpotifySessionsContainer 'Microsoft.DocumentDB/databaseAccounts/sqlDatabases/containers@2024-11-15' = {
-  name: 'spotify_sessions'
-  parent: cosmosDatabase
-  properties: {
-    resource: {
-      id: 'spotify_sessions'
-      partitionKey: {
-        paths: [
-          '/session_id_hash'
-        ]
-        kind: 'Hash'
-        version: 2
-      }
-      // 30-day rolling TTL refreshed on each authenticated request.
-      defaultTtl: 2592000
-    }
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Container Apps Environment
-// ---------------------------------------------------------------------------
-resource containerAppsEnvironment 'Microsoft.App/managedEnvironments@2023-05-01' = {
-  name: containerAppsEnvironmentName
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: 'stmtt${resourceToken}'
   location: location
   tags: tags
+  kind: 'StorageV2'
+  sku: {
+    name: 'Standard_LRS'
+  }
   properties: {
-    appLogsConfiguration: {
-      destination: 'log-analytics'
-      logAnalyticsConfiguration: {
-        customerId: logAnalytics.properties.customerId
-        sharedKey: logAnalytics.listKeys().primarySharedKey
-      }
-    }
+    supportsHttpsTrafficOnly: true
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false
+    allowSharedKeyAccess: false
+    defaultToOAuthAuthentication: true
   }
 }
 
-// ---------------------------------------------------------------------------
-// Container App
-// ---------------------------------------------------------------------------
-resource containerApp 'Microsoft.App/containerApps@2023-05-01' = {
-  name: containerAppName
-  location: location
-  tags: union(tags, { 'azd-service-name': 'web' })
-  dependsOn: [
-    cosmosContainer
-    cosmosSpotifyProfilesContainer
-    cosmosSpotifyPlaysContainer
-    cosmosSpotifySessionsContainer
-  ]
+var functionName = 'func-mtt-${resourceToken}'
+var candidateOrigin = 'https://${app.properties.defaultHostName}'
+var allowCustomOrigin = !empty(customDomainName) && !contains(customDomainName, '*') && !contains(customDomainName, ',')
+
+resource uploadCors 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
+  parent: storage
+  name: 'default'
   properties: {
-    managedEnvironmentId: containerAppsEnvironment.id
-    configuration: {
-      ingress: {
-        external: true
-        targetPort: 5000
-        transport: 'auto'
-        customDomains: customDomainConfigured ? [
-          {
-            name: customDomainName
-            bindingType: 'SniEnabled'
-            certificateId: customDomainCertificateId
-          }
-        ] : []
-      }
-      registries: [
+    cors: {
+      corsRules: [
         {
-          server: acr.properties.loginServer
-          username: acr.listCredentials().username
-          passwordSecretRef: 'acr-password'
-        }
-      ]
-      secrets: concat([
-        {
-          name: 'acr-password'
-          value: acr.listCredentials().passwords[0].value
-        }
-        {
-          name: 'cosmos-connection-string'
-          value: cosmosAccount.listConnectionStrings().connectionStrings[0].connectionString
-        }
-      ], lastfmConfigured ? [
-        {
-          name: 'lastfm-api-key'
-          value: lastfmApiKey
-        }
-      ] : [], spotifyConfigured ? [
-        {
-          name: 'spotify-client-secret'
-          value: spotifyClientSecret
-        }
-        {
-          name: 'spotify-token-encryption-key'
-          value: spotifyTokenEncryptionKey
-        }
-      ] : [])
-    }
-    template: {
-      containers: [
-        {
-          name: 'web'
-          // azd replaces this placeholder with the image it builds and pushes to ACR during `azd deploy`.
-          image: 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
-          env: concat([
-            {
-              name: 'COSMOS_CONNECTION_STRING'
-              secretRef: 'cosmos-connection-string'
-            }
-            {
-              name: 'COSMOS_DATABASE_NAME'
-              value: cosmosDatabaseName
-            }
-            {
-              name: 'COSMOS_CONTAINER_NAME'
-              value: cosmosContainerName
-            }
-          ], lastfmConfigured ? [
-            {
-              name: 'LASTFM_API_KEY'
-              secretRef: 'lastfm-api-key'
-            }
-          ] : [], spotifyConfigured ? [
-            {
-              name: 'SPOTIFY_CLIENT_ID'
-              value: spotifyClientId
-            }
-            {
-              name: 'SPOTIFY_CLIENT_SECRET'
-              secretRef: 'spotify-client-secret'
-            }
-            {
-              name: 'SPOTIFY_REDIRECT_URI'
-              value: spotifyRedirectUri
-            }
-            {
-              name: 'SPOTIFY_TOKEN_ENCRYPTION_KEY'
-              secretRef: 'spotify-token-encryption-key'
-            }
-          ] : [])
-          resources: {
-            cpu: json('0.5')
-            memory: '1Gi'
-          }
-          probes: [
-            {
-              type: 'Startup'
-              httpGet: {
-                path: '/api/ready'
-                port: 5000
-              }
-              initialDelaySeconds: 10
-              periodSeconds: 5
-              timeoutSeconds: 10
-              failureThreshold: 24
-            }
-            {
-              type: 'Readiness'
-              httpGet: {
-                path: '/api/ready'
-                port: 5000
-              }
-              initialDelaySeconds: 10
-              periodSeconds: 10
-              timeoutSeconds: 10
-              failureThreshold: 3
-            }
-            {
-              type: 'Liveness'
-              httpGet: {
-                path: '/api/status'
-                port: 5000
-              }
-              initialDelaySeconds: 30
-              periodSeconds: 30
-              timeoutSeconds: 3
-              failureThreshold: 3
-            }
+          allowedOrigins: allowCustomOrigin ? [candidateOrigin, 'https://${customDomainName}'] : [candidateOrigin]
+          allowedMethods: [
+            'PUT'
           ]
+          allowedHeaders: [
+            'x-ms-blob-type'
+            'x-ms-version'
+            'Content-Type'
+            'If-None-Match'
+          ]
+          exposedHeaders: [
+            'ETag'
+          ]
+          maxAgeInSeconds: 600
         }
       ]
-      scale: {
-        // Set to 0 to minimise cost; increase to 1 if cold-start latency is unacceptable.
-        minReplicas: 0
-        maxReplicas: 10
-      }
     }
   }
 }
 
-output AZURE_CONTAINER_REGISTRY_ENDPOINT string = acr.properties.loginServer
-output AZURE_CONTAINER_REGISTRY_NAME string = acr.name
-output SERVICE_WEB_URI string = 'https://${containerApp.properties.configuration.ingress.fqdn}'
+var blobOwner = 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b'
+var blobContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+var blobDelegator = 'db58b8e5-c6ad-4a2a-8342-4190687cbf4a'
+var queueContributor = '974c5e8b-45b9-4653-ba55-5f855dd0fb88'
+var deploymentContainer = 'deployment'
+var containers = [
+  { name: deploymentContainer, role: blobContributor }
+  { name: 'staging', role: blobContributor }
+  { name: 'azure-webjobs-hosts', role: blobOwner }
+  { name: 'azure-webjobs-secrets', role: blobOwner }
+]
+
+// Containers must precede the app, but CORS on the default service needs the app's assigned hostname.
+resource blobs 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = [for container in containers: {
+  name: '${storage.name}/default/${container.name}'
+  properties: {
+    publicAccess: 'None'
+  }
+}]
+
+resource lifecycle 'Microsoft.Storage/storageAccounts/managementPolicies@2023-05-01' = {
+  parent: storage
+  name: 'default'
+  properties: {
+    policy: {
+      rules: [
+        {
+          name: 'expire-staged-uploads'
+          enabled: true
+          type: 'Lifecycle'
+          definition: {
+            filters: {
+              blobTypes: [
+                'blockBlob'
+              ]
+              prefixMatch: [
+                'staging/'
+              ]
+            }
+            actions: {
+              baseBlob: {
+                delete: {
+                  daysAfterModificationGreaterThan: 1
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
+
+resource queueService 'Microsoft.Storage/storageAccounts/queueServices@2023-05-01' existing = {
+  parent: storage
+  name: 'default'
+}
+
+var queueNames = [
+  'lookups'
+  'imports'
+  'lookups-poison'
+  'imports-poison'
+]
+
+resource queues 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-05-01' = [for queue in queueNames: {
+  parent: queueService
+  name: queue
+  properties: {}
+}]
+
+resource plan 'Microsoft.Web/serverfarms@2024-11-01' = {
+  name: 'plan-mtt-${resourceToken}'
+  location: location
+  tags: tags
+  kind: 'functionapp'
+  sku: {
+    name: 'FC1'
+    tier: 'FlexConsumption'
+  }
+  properties: {
+    reserved: true
+  }
+}
+
+resource app 'Microsoft.Web/sites@2024-11-01' = {
+  name: functionName
+  location: location
+  tags: union(tags, { 'azd-service-name': 'functions' })
+  kind: 'functionapp,linux'
+  identity: {
+    type: 'SystemAssigned'
+  }
+  properties: {
+    serverFarmId: plan.id
+    httpsOnly: true
+    functionAppConfig: {
+      runtime: {
+        name: 'python'
+        version: '3.12'
+      }
+      deployment: {
+        storage: {
+          type: 'blobContainer'
+          value: '${storage.properties.primaryEndpoints.blob}${deploymentContainer}'
+          authentication: {
+            type: 'SystemAssignedIdentity'
+          }
+        }
+      }
+      scaleAndConcurrency: {
+        alwaysReady: []
+        maximumInstanceCount: 40
+        instanceMemoryMB: 2048
+        triggers: {
+          http: {
+            perInstanceConcurrency: 4
+          }
+        }
+      }
+    }
+    siteConfig: {
+      minTlsVersion: '1.2'
+      ftpsState: 'Disabled'
+      appSettings: [
+        { name: 'AzureWebJobsStorage__accountName', value: storage.name }
+        { name: 'AzureWebJobsStorage__credential', value: 'managedidentity' }
+        { name: 'REQUIRE_COSMOS', value: '1' }
+        { name: 'COSMOS_CONNECTION_STRING', value: cosmosAccount.listConnectionStrings().connectionStrings[0].connectionString }
+        { name: 'COSMOS_DATABASE_NAME', value: cosmosDatabase.name }
+        { name: 'COSMOS_CONTAINER_NAME', value: 'searches' }
+        { name: 'LASTFM_API_KEY', value: lastfmApiKey }
+        { name: 'SPOTIFY_CLIENT_ID', value: spotifyClientId }
+        { name: 'SPOTIFY_CLIENT_SECRET', value: spotifyClientSecret }
+        { name: 'SPOTIFY_REDIRECT_URI', value: spotifyRedirectUri }
+        { name: 'SPOTIFY_TOKEN_ENCRYPTION_KEY', value: spotifyTokenEncryptionKey }
+      ]
+    }
+  }
+  dependsOn: [
+    blobs
+    queues
+    jobs
+  ]
+}
+
+// Only delegation-key generation needs account scope; restrict data access to named resources.
+resource delegation 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: storage
+  name: guid(storage.id, app.id, blobDelegator)
+  properties: {
+    principalId: app.identity.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobDelegator)
+  }
+}
+
+resource blobAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (container, i) in containers: {
+  scope: blobs[i]
+  name: guid(blobs[i].id, app.id, container.role)
+  properties: {
+    principalId: app.identity.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', container.role)
+  }
+}]
+
+resource queueAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for (queue, i) in queueNames: {
+  scope: queues[i]
+  name: guid(queues[i].id, app.id, queueContributor)
+  properties: {
+    principalId: app.identity.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', queueContributor)
+  }
+}]
+
+output AZURE_FUNCTIONAPP_NAME string = app.name
+output SERVICE_FUNCTIONS_URI string = candidateOrigin
 output AZURE_COSMOS_DB_ACCOUNT_NAME string = cosmosAccount.name
 output AZURE_COSMOS_DB_ENDPOINT string = cosmosAccount.properties.documentEndpoint

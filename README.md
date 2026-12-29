@@ -24,24 +24,33 @@ Log in with Spotify (or connect Last.fm), type a song title, pick from the autoc
 flowchart LR
   user(["User<br/>(browser)"])
 
-  subgraph app["Flask app (Container Apps)"]
-    api["REST API<br/>app.py"]
+  subgraph app["Python Functions (Flex Consumption)"]
+    api["WSGI → Flask<br/>app.py"]
+    workers["Lookup and import triggers"]
     db["Database layer<br/>database.py"]
   end
 
   subgraph storage["Persistence"]
     sqlite[("SQLite<br/>(local dev)")]
-    cosmos[("Azure Cosmos DB<br/>searches / spotify_profiles / spotify_plays / spotify_sessions")]
+    cosmos[("Serverless Cosmos DB<br/>existing data + jobs")]
+    queues[("Storage queues<br/>lookups / imports")]
+    blobs[("Private staging blobs")]
   end
 
   spotify[("🟢 Spotify Web API<br/>+ Extended Streaming History<br/>(preferred source)")]
   lastfm[("Last.fm API<br/>+ public library HTML<br/>(optional, legacy)")]
 
   user -->|HTTPS| api
+  user -->|Create-only PUT| blobs
+  api -->|Opaque job IDs| queues
+  queues --> workers
+  workers --> blobs
+  workers --> db
   api --> db
   db -.->|"if no Cosmos<br/>credentials"| sqlite
   db -.->|"if Cosmos env vars set"| cosmos
-  api ==>|"OAuth login<br/>recently-played<br/>history import"| spotify
+  api ==>|"OAuth login<br/>recently-played"| spotify
+  workers --> lastfm
   api -->|"track.getInfo<br/>user.getRecentTracks<br/>library scrape"| lastfm
 
   classDef store fill:#1f2937,stroke:#10b981,color:#e5e7eb
@@ -62,7 +71,7 @@ The app supports three configuration modes:
 | **Both** | Spotify takes priority for first-listen and search. The Last.fm widgets remain available as a secondary source. |
 | **Last.fm only** (set `LASTFM_API_KEY`) | Legacy mode for users with long Last.fm scrobble histories but no Spotify export. |
 
-The `/api/status` and `/api/ready` health endpoints are healthy as long as **at least one** of the two providers is configured.
+`/api/status` reports provider configuration. `/api/ready` also checks persistence and, when configured, the application queues and staging container.
 
 1. **Set up Spotify** *(recommended)* — see [Setting up Spotify OAuth](#setting-up-spotify-oauth) below. This is the preferred path: instant lookups, full history, no rate limits.
 
@@ -86,11 +95,17 @@ The `/api/status` and `/api/ready` health endpoints are healthy as long as **at 
    ```bash
    python -m venv .venv
    source .venv/bin/activate   # Windows: .venv\Scripts\activate
-   pip install -r requirements.txt
+   pip install -r requirements-dev.txt
    python app.py
    ```
 
-5. Open http://localhost:5000
+5. Open http://127.0.0.1:5000. Plain Flask uses SQLite, a private `<DB_PATH>.staging` directory and an inline consumer (the `202` may arrive after processing). No cloud account is needed.
+
+### Native Functions locally
+
+Use Python 3.12, Azure Functions Core Tools v4 and a **fresh isolated** Azurite instance (`azurite --skipApiVersionCheck --location .azurite`). In a clean checkout without `.env` or `local.settings.json`, activate the venv and run `python smoke_host.py` on Linux. This creates local queues and a private staging container, starts and restarts the host, and uses a synthetic session and 211 MiB ZIP. It never needs real provider credentials. Use a disposable emulator directory for each run.
+
+For interactive `func start`, use `FUNCTIONS_WORKER_RUNTIME=python`, `AzureWebJobsStorage=UseDevelopmentStorage=true`, an isolated `DB_PATH` and test-only provider settings. Use the queues `imports`, `lookups` and their `-poison` counterparts and container `staging` created above. For browser PUTs, configure **emulator-only** Blob CORS for the exact local origin as in `infra/resources.bicep`. Register the local callback on port 7071 with a test Spotify application. Never point local workers at production queues.
 
 ### Dev Container
 
@@ -145,7 +160,9 @@ The sync API only returns the most recent 50 plays — for years of history use 
 
 1. Log into https://www.spotify.com/account/privacy and request your **Extended Streaming History** (not the basic one — the extended export contains every play back to account creation, with full track metadata and play timestamps).
 2. Spotify emails you a download link within ~5 days. The download is a `.zip` containing one or more `Streaming_History_Audio_*.json` files.
-3. In the app, log in with Spotify, then drop the whole `.zip` into the upload box or select the individual `.json` files. Up to 500 MB per upload.
+3. In the app, log in with Spotify, then select the `.zip` or individual `.json` files. Up to 100 files and 500 MiB **combined**. The browser sends files directly to private storage, not through the Functions HTTP request limit. Each create-only URL is scoped to one generated name for 30 minutes. Refresh older tabs: the legacy multipart endpoint returns `410` for requests that reach Flask; the host can reject oversized requests earlier.
+
+Finalization compares committed sizes, file signatures and ETags with the authenticated job. Workers pin those ETags, stream JSON and seek through ZIPs with bounded reads (500 MiB per entry, 2 GiB expanded total). Completed, failed and cancelled jobs remove staging files. Abandoned blobs become eligible for lifecycle deletion after one day, not necessarily immediately. Local cleanup runs on the next initialization. Cancellation stops further batches, not already saved plays; **Clear data** deletes those too. Re-upload after an interruption is safe.
 
 ### What gets imported
 
@@ -163,7 +180,7 @@ When the Cosmos DB backend is in use (production), Spotify data has a **90-day T
 - Play documents' TTLs are refreshed by re-uploading your Spotify export — the deterministic dedup means it's a safe no-op for plays you already have.
 - If you stop using the app for 90 days, your imported data is automatically deleted. Re-upload at any time to restore it.
 
-The local SQLite backend has no expiry — data lives until you delete the file or click **Disconnect**.
+Local SQLite plays have no expiry. Short-lived job, session and OAuth records still enforce expiry.
 
 ### How lookup works with both sources
 
@@ -211,6 +228,7 @@ flowchart LR
 | `spotify_profiles` | `/profile_id_normalized` | One doc per Spotify user — display name + Fernet-encrypted refresh token + last-sync timestamp |
 | `spotify_plays` | `/profile_id_normalized` | One doc per Spotify play (deterministic SHA-1 ID for natural dedup) |
 | `spotify_sessions` | `/session_id_hash` | Server-side session records (SHA-256 of the session cookie value), 30-day TTL |
+| `jobs` | `/id` | Single-use PKCE state (10 min), work and progress (24 h active, 5 min after lookup or 10 min after import), deletion fences; per-item TTL enabled |
 
 Per-user partitioning means every Spotify query is a single-partition lookup — fast and RU-cheap.
 
@@ -228,104 +246,30 @@ The emulator exposes the database endpoint on `http://localhost:8081` and the lo
 
 ## Deploy to Azure
 
-This project includes everything needed to deploy to **Azure Container Apps** using the [Azure Developer CLI (azd)](https://aka.ms/azd).
+The candidate runs Python 3.12 on Linux Flex Consumption (no always-ready instances), using one Standard LRS storage account for host, deployment, staging and queue data. A system-assigned identity accesses the named containers and queues and signs short-lived user-delegation grants. No image build or registry is needed. Execution, Cosmos RUs, storage, transactions and logs can still incur charges.
 
-### Prerequisites
+### Approval and staging
 
-- [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli)
-- [Azure Developer CLI (azd)](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd)
-- An Azure subscription
+1. **Before provisioning**, privately record the subscription, existing resource group, original `AZURE_ENV_NAME` and `AZURE_LOCATION`, serverless Cosmos account/database, container keys and TTLs above, credential references, DNS/TLS bindings and known-good Container Apps revision. Keep the same session hash, Fernet key and production `https://<existing-host>/api/spotify/callback`. Do not export production data. The template references the original group, account and `lastfm-timetraveler` database as existing and adds only `jobs` to that database. `REQUIRE_COSMOS=1` prevents fallback to SQLite.
+2. Compile with `az bicep build --file infra/main.bicep --stdout`. For each approved target, use Azure CLI subscription deployment **what-if** with the template and securely resolved parameters from `infra/main.parameters.json`. Review privately; stop on replacements, deletions, unexpected account names or secret changes. Do not pass secrets in command history. Use incremental deployment only. After explicit approval use `azd provision` with that exact environment and the provider settings above. `CUSTOM_DOMAIN_NAME` adds the existing HTTPS origin to Blob CORS; it does not bind DNS or certificates.
+3. Stage first against a separately approved **isolated** Cosmos environment with matching containers, distinct storage and test credentials. Exercise the real Cosmos paths, user-delegation PUTs, retries, duplicate delivery, deletion and OAuth across cold starts before production. Verify `/api/ready`, the candidate hostname, domain ownership verification, certificate provisioning and the rollback binding. Never enable two consumers on the same jobs.
 
-### One-command deployment
+### CI and release
 
-```bash
-azd up
-```
+`.github/workflows/lint-build.yml` runs Ruff, pytest, Bicep validation and a native host smoke test against an extracted Linux ZIP. Merging does **not** provision or deploy. Configure required reviewers and a `main`-only branch policy for the GitHub `production` environment, and scope its OIDC federated identity to code deployment on the intended Function App. Set environment variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` and `AZURE_FUNCTIONAPP_NAME` (from provisioning). Manually dispatch **Deploy verified Functions ZIP** on `main` with approval enabled. The retained `azure-aca-deploy.yml` filename now targets Functions only; it verifies the ZIP digest and does not rebuild it.
 
-This single command will:
-1. Build and push the Docker image to **Azure Container Registry**
-2. Provision all infrastructure (**Container Apps Environment**, **Container App**, **Log Analytics**, **Azure Cosmos DB for NoSQL** with the four containers above)
-3. Deploy the application to **Azure Container Apps**
+### Cutover and recovery
 
-`azd up` is idempotent — re-running it just reconciles any new containers (e.g. `spotify_profiles`, `spotify_plays`, `spotify_sessions`). **No data migration is needed**: existing Last.fm cache data stays untouched.
-
-### Provisioned topology
-
-```mermaid
-flowchart TB
-  subgraph rg["Azure Resource Group"]
-    acr["Azure Container Registry"]
-    log["Log Analytics<br/>workspace"]
-
-    subgraph cae["Container Apps Environment"]
-      app["Container App<br/>'web'<br/>(this app)"]
-    end
-
-    subgraph cosmos_acct["Cosmos DB Account (serverless)"]
-      db_ns[(Database:<br/>lastfm-timetraveler)]
-      c1[(searches)]
-      c2[(spotify_profiles)]
-      c3[(spotify_plays)]
-      c4[(spotify_sessions)]
-      db_ns --- c1
-      db_ns --- c2
-      db_ns --- c3
-      db_ns --- c4
-    end
-  end
-
-  acr -->|image pull| app
-  app -->|reads/writes| cosmos_acct
-  app -->|stdout/stderr| log
-```
-
-You will be prompted for:
-- `AZURE_ENV_NAME` — a short name for this environment (e.g. `lastfm-prod`)
-- `AZURE_LOCATION` — Azure region (e.g. `eastus`)
-- `LASTFM_API_KEY` — your Last.fm API key (stored as a secret)
-- `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` — your Spotify app credentials (stored as secrets)
-- `SPOTIFY_REDIRECT_URI` — must be `https://<your-host>/api/spotify/callback` and registered in the Spotify dashboard
-- `SPOTIFY_TOKEN_ENCRYPTION_KEY` — a Fernet key (see [Spotify](#spotify))
-
-The Cosmos connection string is wired into the Container App as a secret reference — you don't need to set it manually.
-
-The resource group, Container App, Container Apps environment, and Log Analytics workspace names are derived from `AZURE_ENV_NAME`. The Azure Container Registry name also uses `AZURE_ENV_NAME`, with a short stable hash suffix because registry names must be globally unique and alphanumeric.
-
-With `lastfm-timetraveler`, the default app URL will be similar to:
-
-```text
-https://ca-lastfm-timetraveler.<managed-environment-suffix>.swedencentral.azurecontainerapps.io
-```
-
-### CI/CD with GitHub Actions
-
-The `.github/workflows/azure-aca-deploy.yml` workflow runs `azd provision` and `azd deploy` automatically on every push to `main`.
-
-**Required GitHub repository variables** (`Settings → Secrets and variables → Actions`):
-
-| Name | Kind | Description |
-|------|------|-------------|
-| `AZURE_CLIENT_ID` | Variable | App registration client ID (for OIDC) |
-| `AZURE_TENANT_ID` | Variable | Azure AD tenant ID |
-| `AZURE_SUBSCRIPTION_ID` | Variable | Azure subscription ID |
-| `AZURE_ENV_NAME` | Variable | azd environment name |
-| `AZURE_LOCATION` | Variable | Azure region (e.g. `eastus`) |
-| `LASTFM_API_KEY` | **Secret** | Last.fm API key |
-| `SPOTIFY_CLIENT_ID` | **Secret** | Spotify app client id |
-| `SPOTIFY_CLIENT_SECRET` | **Secret** | Spotify app client secret |
-| `SPOTIFY_REDIRECT_URI` | Variable | OAuth callback URL (`https://<host>/api/spotify/callback`) |
-| `SPOTIFY_TOKEN_ENCRYPTION_KEY` | **Secret** | Fernet key for encrypting refresh tokens at rest |
-
-To set up federated credentials (OIDC) for the service principal, follow the [azd GitHub Actions guide](https://learn.microsoft.com/azure/developer/azure-developer-cli/configure-devops-pipeline).
-
-[Dependabot](.github/dependabot.yml) is configured to open weekly PRs for pip, Docker, and GitHub Actions dependency updates.
+- Pause submissions and drain in-flight work. Only with separate approval switch the hostname and TLS binding, leaving the old revision intact. Verify HTTPS, login/callback, sync, upload, first listen, history, deletion and logout. Monitor failures, oldest queue message, expired leases and poison queues without logging query strings, signed URLs or user data. Messages contain only IDs. After five deliveries poison handlers mark failures; investigate the cause before replaying work. Never replay deleted or cancelled jobs.
+- **Rollback:** pause intake, reconcile queued IDs with the job ledger, drain or disable queue triggers, then restore the previous DNS/TLS binding and known-good revision. Retain outstanding staging data and job records for reconciliation within their retention windows. Do not restore over newer Cosmos records.
+- Only after the observation window and explicit cleanup approval, verify ownership and dependencies before removing obsolete app-specific compute, registry, unused environment, roles and legacy container files. Never delete the resource group or database. Compare private 7- and 30-day costs at similar traffic including storage and logging. The fixed registry meter stops only after retirement and billing settlement.
 
 ## How it works
 
 - **Autocomplete** — calls `/api/spotify/search` (your imported plays) and/or Last.fm's `track.search` in parallel; results are merged with **Spotify hits taking priority**.
 - **First listen (Spotify, preferred)** — single partition-keyed Cosmos query (or indexed SQLite lookup): `MIN(played_at_unix)` for `(profile_id, track, artist)`. Always instant, no API rate limits, complete history.
 - **First listen (Last.fm, fallback)** — `track.getInfo` for play count, then a public-library HTML scrape for the oldest scrobble; falls back to scanning `user.getRecentTracks` pages backward.
-- **Async lookups** — `/api/first-listen` returns `202` with a `lookup_id`; the client polls `/api/lookup-progress?lookup_id=` for status. Progress lives in an in-memory dict, not the database.
+- **Async lookups** — cache hits and Spotify-only results are immediate. A Last.fm miss returns `202` with a server-generated `lookup_id`; poll `/api/lookup-progress?lookup_id=` from the same browser. A separate HttpOnly owner cookie authorizes access to shared progress.
 - **Scrape resilience** — public Last.fm HTML page fetches use retry/backoff for transient failures (timeouts, connection errors, `429`, `5xx`).
 - **Caching** — confirmed Last.fm lookups are written to the `searches` container/table. Spotify lookups don't need a cache — they're already instant.
 - Built with **Flask** (backend) and vanilla **HTML/CSS/JS** (frontend, single file: [`static/index.html`](static/index.html)).
@@ -351,7 +295,9 @@ To set up federated credentials (OIDC) for the service principal, follow the [az
 | `GET /api/spotify/callback` | OAuth callback — exchanges the auth code for tokens and creates a session |
 | `POST /api/spotify/logout` | Delete the server-side session and clear the cookie |
 | `GET /api/spotify/status` | Reports `logged_in`, profile id, display name, and import stats |
-| `POST /api/spotify/upload` | Multipart upload of `.json` / `.zip` Spotify history files (session required) |
+| `POST /api/spotify/upload/init` | Send `files: [{name, size}]`; PUT each file to its returned URL as a block blob |
+| `POST /api/spotify/upload/finalize` | Send `job_id` and ordered `etags`; returns `202` with `job_id` and `files_queued` |
+| `POST /api/spotify/upload/cancel` | Cancel by `job_id` and remove staging data |
 | `GET /api/spotify/import-progress` | Poll progress of an in-flight Spotify history import |
 | `POST /api/spotify/sync` | Pull the last 50 plays from Spotify's `recently-played` and append them |
 | `DELETE /api/spotify/data` | Clear imported plays for the logged-in user |

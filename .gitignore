@@ -6,3 +6,10 @@ venv/
 .azure/
 *.db
 my_spotify_data/
+local.settings.json
+.python_packages/
+*.staging/
+__azurite_db_*
+__blobstorage__/
+__queuestorage__/
+.azurite/
