@@ -78,7 +78,7 @@ jobs:
 
       - name: Save verified ZIP for this deployment only
         if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: functions-zip
           path: functions.zip
