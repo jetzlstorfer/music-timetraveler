@@ -75,7 +75,10 @@ jobs:
           cd smoke
           export PYTHONPATH="$PWD/.python_packages/lib/site-packages"
           export PYTHONFAULTHANDLER=1
-          python smoke_host.py
+          mkdir -p "$RUNNER_TEMP/fh"
+          printf 'import faulthandler, os\nfaulthandler.enable(file=open(os.path.join(os.environ["RUNNER_TEMP"], "fh", "fault-%%d.log" %% os.getpid()), "w"), all_threads=True)\n' > "$RUNNER_TEMP/fh/sitecustomize.py"
+          export PYTHONPATH="$RUNNER_TEMP/fh:$PYTHONPATH"
+          python smoke_host.py || { s=$?; for f in "$RUNNER_TEMP"/fh/fault-*.log; do echo "=== $f"; cat "$f"; done; exit $s; }
 
       - name: Save verified ZIP for this deployment only
         if: github.event_name != 'pull_request'
