@@ -246,7 +246,7 @@ The emulator exposes the database endpoint on `http://localhost:8081` and the lo
 
 ## Deploy to Azure
 
-Production runs Python 3.13 on Linux Flex Consumption (no always-ready instances), using one Standard LRS storage account for host, deployment, staging and queue data. A system-assigned identity accesses the named containers and queues and signs short-lived user-delegation grants. No image build or registry is needed. Execution, Cosmos RUs, storage, transactions and logs can still incur charges.
+The template targets Python 3.13 on Linux Flex Consumption (no always-ready instances), using one Standard LRS storage account for host, deployment, staging and queue data. A system-assigned identity accesses the named containers and queues and signs short-lived user-delegation grants. No image build or registry is needed. Execution, Cosmos RUs, storage, transactions and logs can still incur charges.
 
 ### Approval and staging
 
@@ -257,6 +257,8 @@ Production runs Python 3.13 on Linux Flex Consumption (no always-ready instances
 ### CI and release
 
 `.github/workflows/lint-build.yml` runs Ruff, pytest, Bicep validation and a native host smoke test against an extracted Linux ZIP. Every push or merge to `main` runs verification and then deploys the verified ZIP to the Function App (infrastructure is not provisioned). Keep a `main`-only branch policy on the GitHub `production` environment (no required reviewers, so deploys run automatically), and scope its OIDC federated identity to code deployment on the intended Function App. Set environment variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID` and `AZURE_FUNCTIONAPP_NAME` (from provisioning). The **Deploy verified Functions ZIP** workflow can also be dispatched manually on `main` with approval enabled. The retained `azure-aca-deploy.yml` filename now targets Functions only; it verifies the ZIP digest and does not rebuild it.
+
+The deployment preflight rejects a target that is not running Python 3.13. Changing the template does not update an existing app: a runtime upgrade requires separate approval and an isolated staging rehearsal before production. Updating the runtime and deploying its matching ZIP are separate operations, so the existing Python 3.12 package may be incompatible during the transition. Do not merge and rely on automatic deployment until an approved transition and rollback plan accounts for that gap. Rollback must likewise coordinate the runtime and its matching ZIP.
 
 ### Verification and recovery
 
