@@ -103,7 +103,7 @@ The app supports three configuration modes:
 
 ### Native Functions locally
 
-Use Python 3.12, Azure Functions Core Tools v4 and a **fresh isolated** Azurite instance (`azurite --skipApiVersionCheck --location .azurite`). In a clean checkout without `.env` or `local.settings.json`, activate the venv and run `python smoke_host.py` on Linux. This creates local queues and a private staging container, starts and restarts the host, and uses a synthetic session and 211 MiB ZIP. It never needs real provider credentials. Use a disposable emulator directory for each run.
+Use Python 3.13, Azure Functions Core Tools v4 and a **fresh isolated** Azurite instance (`azurite --skipApiVersionCheck --location .azurite`). In a clean checkout without `.env` or `local.settings.json`, activate the venv and run `python smoke_host.py` on Linux. This creates local queues and a private staging container, starts and restarts the host, and uses a synthetic session and 211 MiB ZIP. It never needs real provider credentials. Use a disposable emulator directory for each run.
 
 For interactive `func start`, use `FUNCTIONS_WORKER_RUNTIME=python`, `AzureWebJobsStorage=UseDevelopmentStorage=true`, an isolated `DB_PATH` and test-only provider settings. Use the queues `imports`, `lookups` and their `-poison` counterparts and container `staging` created above. For browser PUTs, configure **emulator-only** Blob CORS for the exact local origin as in `infra/resources.bicep`. Register the local callback on port 7071 with a test Spotify application. Never point local workers at production queues.
 
@@ -246,7 +246,7 @@ The emulator exposes the database endpoint on `http://localhost:8081` and the lo
 
 ## Deploy to Azure
 
-Production runs Python 3.12 on Linux Flex Consumption (no always-ready instances), using one Standard LRS storage account for host, deployment, staging and queue data. A system-assigned identity accesses the named containers and queues and signs short-lived user-delegation grants. No image build or registry is needed. Execution, Cosmos RUs, storage, transactions and logs can still incur charges.
+Production runs Python 3.13 on Linux Flex Consumption (no always-ready instances), using one Standard LRS storage account for host, deployment, staging and queue data. A system-assigned identity accesses the named containers and queues and signs short-lived user-delegation grants. No image build or registry is needed. Execution, Cosmos RUs, storage, transactions and logs can still incur charges.
 
 ### Approval and staging
 

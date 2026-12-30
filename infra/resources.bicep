@@ -189,7 +189,7 @@ resource app 'Microsoft.Web/sites@2024-11-01' = {
     functionAppConfig: {
       runtime: {
         name: 'python'
-        version: '3.12'
+        version: '3.13'
       }
       deployment: {
         storage: {
