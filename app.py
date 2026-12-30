@@ -1271,17 +1271,7 @@ def spotify_logout():
     if sid:
         db.delete_spotify_session(sid)
     resp = jsonify({"ok": True})
-    # Not delete_cookie(): it sends Expires=1970-01-01, which crashes the Functions
-    # Python 3.13 worker (segfault in cookie timestamp conversion).
-    resp.set_cookie(
-        SPOTIFY_SESSION_COOKIE,
-        "",
-        max_age=0,
-        secure=request.is_secure or db.production(),
-        httponly=True,
-        samesite="Lax",
-        path="/",
-    )
+    resp.delete_cookie(SPOTIFY_SESSION_COOKIE, path="/")
     return resp
 
 
