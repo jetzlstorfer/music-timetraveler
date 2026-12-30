@@ -1,6 +1,8 @@
 name: Deploy verified Functions ZIP
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       approved:
@@ -14,7 +16,7 @@ permissions:
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/main' && inputs.approved
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.approved)
     uses: ./.github/workflows/lint-build.yml
 
   deploy:
