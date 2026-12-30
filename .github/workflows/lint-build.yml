@@ -74,6 +74,7 @@ jobs:
           source .hostenv/bin/activate
           cd smoke
           export PYTHONPATH="$PWD/.python_packages/lib/site-packages"
+          export PYTHONFAULTHANDLER=1
           python smoke_host.py
 
       - name: Save verified ZIP for this deployment only
